@@ -36,6 +36,121 @@ pub fn normalize_playback_speed(speed: f32) -> f32 {
         .unwrap_or(1.0)
 }
 
+/// Number of bell nodes each pad equalizer has.
+pub const EQ_BAND_COUNT: usize = 5;
+
+/// Quietest and loudest an EQ node can go, in decibels.
+pub const EQ_MIN_GAIN_DB: f32 = -12.0;
+pub const EQ_MAX_GAIN_DB: f32 = 12.0;
+
+/// Widest and narrowest bell of an EQ node. Low Q spreads the boost across
+/// neighbouring frequencies; high Q focuses it on the node frequency.
+pub const EQ_MIN_Q: f32 = 0.5;
+pub const EQ_MAX_Q: f32 = 8.0;
+
+/// Ends of the frequency axis, on a log scale in the EQ panel.
+pub const EQ_MIN_FREQ: f32 = 40.0;
+pub const EQ_MAX_FREQ: f32 = 16_000.0;
+
+/// A gain change below this decibel count reads as a flat band.
+pub const EQ_FLAT_DB: f32 = 0.05;
+
+/// One bell node of a pad equalizer: a peaking filter around `freq`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EqBand {
+    pub freq: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl EqBand {
+    /// Build a node, clamping every value into the offered ranges so saved
+    /// JSON and drag arithmetic can never hand the mixer an outlier.
+    pub fn new(freq: f32, gain_db: f32, q: f32) -> Self {
+        Self {
+            freq: if freq.is_finite() {
+                freq.clamp(EQ_MIN_FREQ, EQ_MAX_FREQ)
+            } else {
+                1_000.0
+            },
+            gain_db: if gain_db.is_finite() {
+                gain_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB)
+            } else {
+                0.0
+            },
+            q: if q.is_finite() {
+                q.clamp(EQ_MIN_Q, EQ_MAX_Q)
+            } else {
+                1.0
+            },
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.gain_db.abs() > EQ_FLAT_DB
+    }
+}
+
+/// The five bells of one pad, low frequency first.
+pub type EqBands = [EqBand; EQ_BAND_COUNT];
+
+/// Node frequencies a fresh equalizer opens with.
+pub fn default_eq_bands() -> EqBands {
+    [
+        EqBand::new(80.0, 0.0, 1.0),
+        EqBand::new(300.0, 0.0, 1.0),
+        EqBand::new(1_000.0, 0.0, 1.0),
+        EqBand::new(3_500.0, 0.0, 1.0),
+        EqBand::new(12_000.0, 0.0, 1.0),
+    ]
+}
+
+/// Whether any node of the set is raised or cut.
+pub fn eq_is_active(bands: &EqBands) -> bool {
+    bands.iter().any(|band| band.is_active())
+}
+
+/// Clamp a saved set of nodes into the offered ranges.
+///
+/// Saved JSON is user-editable: missing or broken entries fall back to the
+/// default node, and every surviving value is clamped by [`EqBand::new`].
+pub fn normalize_eq_bands(saved: Option<&EqBands>) -> EqBands {
+    let Some(saved) = saved else {
+        return default_eq_bands();
+    };
+    let defaults = default_eq_bands();
+    let mut bands = defaults;
+    for (index, band) in saved.iter().enumerate() {
+        if band.freq.is_finite() && band.gain_db.is_finite() && band.q.is_finite() {
+            bands[index] = EqBand::new(band.freq, band.gain_db, band.q);
+        } else {
+            bands[index] = defaults[index];
+        }
+    }
+    bands
+}
+
+/// Format an EQ gain without a leading zero: `+3.0 dB`, `-2.5 dB`, `0.0 dB`.
+pub fn format_eq_gain(gain_db: f32) -> String {
+    format!("{gain_db:+.1} dB")
+}
+
+/// Format an EQ frequency in the shortest readable unit: `80 Hz`, `1.5 kHz`.
+pub fn format_eq_frequency(freq: f32) -> String {
+    if freq >= 10_000.0 {
+        let tenths = (freq / 100.0).round() as u32;
+        if tenths.is_multiple_of(10) {
+            format!("{} kHz", tenths / 10)
+        } else {
+            format!("{:.1} kHz", tenths as f32 / 10.0)
+        }
+    } else if freq >= 1_000.0 {
+        format!("{:.1} kHz", freq / 1_000.0)
+    } else {
+        format!("{} Hz", freq.round() as u32)
+    }
+}
+
 /// Format a playback rate without trailing zeros: `0.25×`, `1×`, `1.5×`.
 pub fn format_playback_speed(speed: f32) -> String {
     let speed = normalize_playback_speed(speed);
@@ -179,6 +294,8 @@ pub struct Sound {
     /// Trim boundaries in seconds on the original file.
     pub trim_start: f32,
     pub trim_end: f32,
+    /// The five EQ bells applied to this pad while it plays.
+    pub eq: EqBands,
     pub shortcut: Option<KeyShortcut>,
 }
 
@@ -205,12 +322,18 @@ impl Sound {
             decoded: None,
             trim_start: 0.0,
             trim_end: 0.0,
+            eq: default_eq_bands(),
             shortcut: None,
         }
     }
 
     pub fn is_ready(&self) -> bool {
         matches!(self.status, SoundStatus::Ready)
+    }
+
+    /// Whether any of this pad's EQ bells is raised or cut.
+    pub fn eq_is_active(&self) -> bool {
+        eq_is_active(&self.eq)
     }
 
     pub fn duration(&self) -> f32 {
@@ -379,7 +502,9 @@ pub fn peak_to_db(value: f32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyShortcut, PLAYBACK_SPEEDS, Sound, format_percent, format_playback_speed,
+        EQ_BAND_COUNT, EQ_MAX_FREQ, EQ_MAX_GAIN_DB, EQ_MAX_Q, EQ_MIN_FREQ, EQ_MIN_Q, EqBand,
+        KeyShortcut, PLAYBACK_SPEEDS, Sound, default_eq_bands, format_eq_frequency,
+        format_eq_gain, format_percent, format_playback_speed, normalize_eq_bands,
         normalize_playback_speed,
     };
     use gpui_kit::{Keystroke, Modifiers};
@@ -457,5 +582,41 @@ mod tests {
         let shortcut =
             KeyShortcut::from_keystroke(&keystroke("1", true, true, false)).expect("shortcut");
         assert_eq!(shortcut.label(), "Ctrl+Alt+1");
+    }
+
+    #[test]
+    fn eq_bands_clamp_out_of_range_values() {
+        let band = EqBand::new(1.0, 40.0, 100.0);
+        assert_eq!(band.freq, EQ_MIN_FREQ);
+        assert_eq!(band.gain_db, EQ_MAX_GAIN_DB);
+        assert_eq!(band.q, EQ_MAX_Q);
+        assert_eq!(EqBand::new(50_000.0, 0.0, 1.0).freq, EQ_MAX_FREQ);
+        assert!(!EqBand::new(1_000.0, 0.0, 1.0).is_active());
+        assert!(EqBand::new(1_000.0, 0.1, 1.0).is_active());
+
+        let broken = [EqBand {
+            freq: f32::NAN,
+            gain_db: f32::NAN,
+            q: f32::NAN,
+        }; EQ_BAND_COUNT];
+        let normalized = normalize_eq_bands(Some(&broken));
+        assert_eq!(normalized, default_eq_bands());
+        assert_eq!(normalize_eq_bands(None), default_eq_bands());
+        assert_eq!(
+            normalize_eq_bands(Some(&[EqBand::new(20.0, 30.0, 0.1); EQ_BAND_COUNT])),
+            [EqBand::new(EQ_MIN_FREQ, EQ_MAX_GAIN_DB, EQ_MIN_Q); EQ_BAND_COUNT]
+        );
+    }
+
+    #[test]
+    fn eq_labels_are_short_and_signed() {
+        assert_eq!(format_eq_gain(3.0), "+3.0 dB");
+        assert_eq!(format_eq_gain(-2.5), "-2.5 dB");
+        assert_eq!(format_eq_gain(0.0), "+0.0 dB");
+        assert_eq!(format_eq_frequency(80.0), "80 Hz");
+        assert_eq!(format_eq_frequency(300.0), "300 Hz");
+        assert_eq!(format_eq_frequency(1_000.0), "1.0 kHz");
+        assert_eq!(format_eq_frequency(3_500.0), "3.5 kHz");
+        assert_eq!(format_eq_frequency(12_000.0), "12 kHz");
     }
 }

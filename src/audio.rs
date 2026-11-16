@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::File,
     path::Path,
     sync::{
@@ -22,7 +22,10 @@ use symphonia::core::{
     meta::MetadataOptions,
 };
 
-use crate::model::{MAX_SOUND_VOLUME, SoundId, normalize_playback_speed};
+use crate::model::{
+    MAX_SOUND_VOLUME, SoundId, EqBands, EQ_BAND_COUNT, eq_is_active, normalize_eq_bands,
+    normalize_playback_speed,
+};
 
 const WAVEFORM_BUCKETS: usize = 48;
 const MIC_PREBUFFER_SECONDS: f32 = 0.03;
@@ -81,6 +84,113 @@ pub struct DeviceChoice {
     pub is_virtual: bool,
 }
 
+/// One peaking biquad per EQ node: the RBJ coefficients plus the stereo
+/// delay lines the recursive difference equation reads each sample.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    left: [f32; 4],
+    right: [f32; 4],
+}
+
+impl Biquad {
+    /// Coefficients for a bell centred on `freq`, from the Audio EQ
+    /// Cookbook (`A = 10^(gain/40)`), states zeroed.
+    fn peaking(freq: f32, gain_db: f32, q: f32, sample_rate: u32) -> Self {
+        let a = 10f32.powf(gain_db / 40.0);
+        let omega = std::f32::consts::TAU * freq / sample_rate as f32;
+        let alpha = omega.sin() / (2.0 * q);
+        let cos = omega.cos();
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cos) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cos) / a0,
+            a2: (1.0 - alpha / a) / a0,
+            left: [0.0; 4],
+            right: [0.0; 4],
+        }
+    }
+
+    /// Filter one stereo frame through the bell.
+    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let l = self.b0 * left + self.b1 * self.left[0] + self.b2 * self.left[1]
+            - self.a1 * self.left[2]
+            - self.a2 * self.left[3];
+        let r = self.b0 * right + self.b1 * self.right[0] + self.b2 * self.right[1]
+            - self.a1 * self.right[2]
+            - self.a2 * self.right[3];
+        self.left[1] = self.left[0];
+        self.left[0] = left;
+        self.left[3] = self.left[2];
+        self.left[2] = l;
+        self.right[1] = self.right[0];
+        self.right[0] = right;
+        self.right[3] = self.right[2];
+        self.right[2] = r;
+        (l, r)
+    }
+}
+
+/// The five bells of one pad, chained in series and applied to a voice while
+/// it renders. Coefficients track the output sample rate, so a device change
+/// retunes every bell instead of pitching it.
+#[derive(Clone)]
+struct EqFilter {
+    bands: EqBands,
+    sample_rate: u32,
+    biquads: [Biquad; EQ_BAND_COUNT],
+}
+
+impl EqFilter {
+    fn new(bands: EqBands, sample_rate: u32) -> Self {
+        Self {
+            bands,
+            sample_rate,
+            biquads: build_biquads(&bands, sample_rate),
+        }
+    }
+
+    /// Adopt new nodes or a new output rate, keeping the filter states alive
+    /// so a live drag never clicks.
+    fn retune(&mut self, bands: EqBands, sample_rate: u32) {
+        if bands != self.bands || sample_rate != self.sample_rate {
+            self.bands = bands;
+            self.sample_rate = sample_rate;
+            self.biquads = build_biquads(&bands, sample_rate);
+        }
+    }
+
+    /// Re-derive the coefficients after the output device changed rate.
+    fn sync_rate(&mut self, sample_rate: u32) {
+        if self.sample_rate != sample_rate {
+            self.sample_rate = sample_rate;
+            self.biquads = build_biquads(&self.bands, sample_rate);
+        }
+    }
+
+    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let mut left = left;
+        let mut right = right;
+        for biquad in &mut self.biquads {
+            (left, right) = biquad.process(left, right);
+        }
+        (left, right)
+    }
+}
+
+fn build_biquads(bands: &EqBands, sample_rate: u32) -> [Biquad; EQ_BAND_COUNT] {
+    std::array::from_fn(|index| {
+        let band = &bands[index];
+        Biquad::peaking(band.freq, band.gain_db, band.q, sample_rate)
+    })
+}
+
 impl DeviceChoice {
     pub fn label(&self) -> String {
         if self.is_virtual {
@@ -133,6 +243,8 @@ struct Voice {
     gain: f32,
     /// Playback rate for this pad only.
     speed: f32,
+    /// The pad's equalizer, present only while any bell is raised or cut.
+    eq: Option<EqFilter>,
     looping: bool,
     finished: bool,
 }
@@ -294,6 +406,51 @@ fn write_stereo(frame: &mut [f32], left: f32, right: f32) {
     }
 }
 
+/// Length of the rolling window one pad's spectrum is computed from, in
+/// samples: about 43 ms at 48 kHz, enough resolution to separate the bells.
+const SPECTRUM_CAPTURE_SIZE: usize = 2048;
+
+/// A rolling mono capture of one pad's rendered samples, post-EQ, that the
+/// EQ panel turns into a live spectrum while the pad plays.
+struct SpectrumCapture {
+    ring: Vec<f32>,
+    write: usize,
+    filled: usize,
+    sample_rate: u32,
+}
+
+impl SpectrumCapture {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            ring: vec![0.0; SPECTRUM_CAPTURE_SIZE],
+            write: 0,
+            filled: 0,
+            sample_rate,
+        }
+    }
+
+    /// A device rate change invalidates the window: start over.
+    fn sync_rate(&mut self, sample_rate: u32) {
+        if self.sample_rate != sample_rate {
+            *self = Self::new(sample_rate);
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.ring[self.write] = sample;
+        self.write = (self.write + 1) % self.ring.len();
+        self.filled = (self.filled + 1).min(self.ring.len());
+    }
+
+    /// The window ordered oldest first, with the rate it was rendered at.
+    fn snapshot(&self) -> (Vec<f32>, u32) {
+        let mut samples = Vec::with_capacity(self.filled);
+        samples.extend_from_slice(&self.ring[self.write..]);
+        samples.extend_from_slice(&self.ring[..self.write]);
+        (samples, self.sample_rate)
+    }
+}
+
 struct Mixer {
     voices: Vec<Voice>,
     current: Option<CurrentPlayback>,
@@ -303,6 +460,11 @@ struct Mixer {
     mic_gain: f32,
     /// Keep the previous voices alive when a new pad is triggered.
     polyphonic: bool,
+    /// The EQ nodes of each pad, applied to its voices while they render.
+    eq_banks: HashMap<SoundId, EqBands>,
+    /// A rolling mono capture per pad on air, post-EQ, feeding the live
+    /// spectrum the pad's EQ panel draws behind its nodes.
+    spectrum: HashMap<SoundId, SpectrumCapture>,
     mic: MicBuffer,
     paused: bool,
     output_rate: u32,
@@ -322,6 +484,8 @@ impl Default for Mixer {
             mic_monitor: false,
             mic_gain: 1.0,
             polyphonic: false,
+            eq_banks: HashMap::new(),
+            spectrum: HashMap::new(),
             mic: MicBuffer::default(),
             paused: false,
             output_rate: 48_000,
@@ -367,6 +531,12 @@ impl Mixer {
         let position =
             (frames * f64::from(start_ratio.clamp(0.0, 1.0))).min((frames - 1.0).max(0.0));
         let speed = normalize_playback_speed(speed);
+        let eq = self
+            .eq_banks
+            .get(&sound_id)
+            .copied()
+            .filter(eq_is_active)
+            .map(|bands| EqFilter::new(bands, self.output_rate));
         self.voices.push(Voice {
             token,
             sound_id,
@@ -374,6 +544,7 @@ impl Mixer {
             position,
             gain: gain.clamp(0.0, MAX_SOUND_VOLUME),
             speed,
+            eq,
             looping: false,
             finished: false,
         });
@@ -425,8 +596,34 @@ impl Mixer {
         }
     }
 
+    /// Store the nodes of a pad and re-tune its voices that are on air, so
+    /// a live drag is heard immediately without restarting the clip.
+    fn set_sound_eq(&mut self, sound_id: SoundId, bands: EqBands) {
+        let bands = normalize_eq_bands(Some(&bands));
+        self.eq_banks.insert(sound_id, bands);
+        let rate = self.output_rate;
+        for voice in &mut self.voices {
+            if voice.sound_id == sound_id {
+                if eq_is_active(&bands) {
+                    match &mut voice.eq {
+                        Some(filter) => filter.retune(bands, rate),
+                        None => voice.eq = Some(EqFilter::new(bands, rate)),
+                    }
+                } else {
+                    voice.eq = None;
+                }
+            }
+        }
+    }
+
+    /// Forget the nodes of a pad that left the bank.
+    fn remove_sound_eq(&mut self, sound_id: SoundId) {
+        self.eq_banks.remove(&sound_id);
+    }
+
     fn stop_all(&mut self) {
         self.voices.clear();
+        self.spectrum.clear();
         self.current = None;
         self.paused = false;
         self.level_l = 0.0;
@@ -540,6 +737,17 @@ impl Mixer {
         let mic_enabled = self.mic_monitor && self.mic_gain > 0.001;
         let mic_gain = self.mic_gain;
 
+        // Every pad on air gets a rolling capture the EQ panel draws as a
+        // live spectrum behind its nodes.
+        for voice in &self.voices {
+            if !voice.finished {
+                self.spectrum
+                    .entry(voice.sound_id)
+                    .or_insert_with(|| SpectrumCapture::new(sample_rate))
+                    .sync_rate(sample_rate);
+            }
+        }
+
         for frame_index in 0..frames {
             let mut left = 0.0f32;
             let mut right = 0.0f32;
@@ -568,8 +776,17 @@ impl Mixer {
                 let r0 = samples[index * 2 + 1];
                 let l1 = samples[next * 2];
                 let r1 = samples[next * 2 + 1];
-                left += (l0 + (l1 - l0) * frac) * voice.gain;
-                right += (r0 + (r1 - r0) * frac) * voice.gain;
+                let mut voice_left = (l0 + (l1 - l0) * frac) * voice.gain;
+                let mut voice_right = (r0 + (r1 - r0) * frac) * voice.gain;
+                if let Some(eq) = &mut voice.eq {
+                    eq.sync_rate(sample_rate);
+                    (voice_left, voice_right) = eq.process(voice_left, voice_right);
+                }
+                if let Some(capture) = self.spectrum.get_mut(&voice.sound_id) {
+                    capture.push((voice_left + voice_right) * 0.5);
+                }
+                left += voice_left;
+                right += voice_right;
 
                 voice.position +=
                     f64::from(voice.speed) * voice.decoded.sample_rate as f64 / sample_rate as f64;
@@ -610,6 +827,9 @@ impl Mixer {
         self.mic_level = (self.mic_level * 0.90).min(2.0);
 
         self.voices.retain(|voice| !voice.finished);
+        self.spectrum.retain(|sound_id, _| {
+            self.voices.iter().any(|voice| voice.sound_id == *sound_id)
+        });
         self.refresh_current();
     }
 
@@ -884,6 +1104,26 @@ impl AudioEngine {
 
     pub fn set_playback_speed(&self, sound_id: SoundId, speed: f32) {
         lock_mixer(&self.mixer).set_playback_speed(sound_id, speed);
+    }
+
+    /// Store the EQ bells of a pad and re-tune the clip already on air.
+    pub fn set_sound_eq(&self, sound_id: SoundId, bands: EqBands) {
+        lock_mixer(&self.mixer).set_sound_eq(sound_id, bands);
+    }
+
+    /// Forget the EQ of a pad that left the bank.
+    pub fn remove_sound_eq(&self, sound_id: SoundId) {
+        lock_mixer(&self.mixer).remove_sound_eq(sound_id);
+    }
+
+    /// The rolling post-EQ sample window of a pad still on air, oldest first,
+    /// with the output rate it was rendered at. The EQ panel turns it into a
+    /// live spectrum behind the nodes.
+    pub fn spectrum_capture(&self, sound_id: SoundId) -> Option<(Vec<f32>, u32)> {
+        lock_mixer(&self.mixer)
+            .spectrum
+            .get(&sound_id)
+            .map(SpectrumCapture::snapshot)
     }
 
     pub fn set_mic_monitor(&self, enabled: bool) {
@@ -1330,6 +1570,7 @@ fn build_waveform(stereo: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{EqBand, default_eq_bands};
 
     #[test]
     fn virtual_devices_are_recognized_by_name() {
@@ -1567,6 +1808,131 @@ mod tests {
         let current = mixer.snapshot().current;
         assert!(current.is_some());
         assert!(current.unwrap().position < 0.1);
+    }
+
+    /// A looping 1 kHz tone, used to measure the EQ bells.
+    fn tone_at(freq: f32, seconds: f32) -> DecodedSound {
+        let rate = 48_000u32;
+        let frames = (rate as f32 * seconds) as usize;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|index| {
+                let phase = index as f32 / rate as f32 * freq * std::f32::consts::TAU;
+                let value = 0.3 * phase.sin();
+                [value, value]
+            })
+            .collect();
+        DecodedSound {
+            samples: Arc::from(samples.into_boxed_slice()),
+            sample_rate: rate,
+            duration: frames as f32 / rate as f32,
+            waveform: Arc::from(vec![1.0f32; WAVEFORM_BUCKETS].into_boxed_slice()),
+        }
+    }
+
+    fn rendered_rms(mixer: &mut Mixer) -> f32 {
+        let mut buffer = vec![0.0f32; 48_000 * 2];
+        // Skip the loop seam and the filter's settling transient.
+        mixer.render(&mut buffer[..96 * 2], 2, 48_000);
+        buffer.fill(0.0);
+        mixer.render(&mut buffer, 2, 48_000);
+        let energy = buffer.iter().map(|sample| sample * sample).sum::<f32>();
+        (energy / buffer.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn a_flat_eq_leaves_the_tone_alone_and_a_cut_attenuates_it() {
+        let mut flat = Mixer::default();
+        flat.trigger(1, Arc::new(tone_at(1_000.0, 1.0)), 1.0, 0.0, 1.0);
+        flat.set_current_looping(true);
+        let clean = rendered_rms(&mut flat);
+
+        let mut cut = Mixer::default();
+        cut.trigger(1, Arc::new(tone_at(1_000.0, 1.0)), 1.0, 0.0, 1.0);
+        cut.set_current_looping(true);
+        let mut bands = default_eq_bands();
+        bands[2] = EqBand::new(1_000.0, -12.0, 1.0);
+        cut.set_sound_eq(1, bands);
+        let cut_level = rendered_rms(&mut cut);
+
+        assert!(
+            clean > 0.15,
+            "the unfiltered tone should render audibly, got {clean}"
+        );
+        assert!(
+            cut_level < clean * 0.35,
+            "a 12 dB bell cut at 1 kHz should roughly quarter the tone: \
+             {clean} -> {cut_level}"
+        );
+
+        // Going back to flat while the clip is on air restores the level
+        // without restarting the transport.
+        cut.set_sound_eq(1, default_eq_bands());
+        let restored = rendered_rms(&mut cut);
+        assert!(
+            (restored - clean).abs() < clean * 0.2,
+            "flattening the EQ should restore the tone: {clean} -> {restored}"
+        );
+    }
+
+    #[test]
+    fn the_eq_survives_restarting_the_pad() {
+        let mut mixer = Mixer::default();
+        let mut bands = default_eq_bands();
+        bands[4] = EqBand::new(12_000.0, 6.0, 2.0);
+        mixer.set_sound_eq(3, bands);
+        mixer.trigger(3, Arc::new(tone_at(1_000.0, 0.2)), 1.0, 0.0, 1.0);
+        assert!(mixer.voices[0].eq.is_some(), "the new voice carries the EQ");
+        mixer.set_sound_eq(3, default_eq_bands());
+        mixer.trigger(3, Arc::new(tone_at(1_000.0, 0.2)), 1.0, 0.0, 1.0);
+        assert!(
+            mixer.voices[0].eq.is_none(),
+            "a flat EQ must not install a filter"
+        );
+    }
+
+    #[test]
+    fn the_eq_panel_gets_a_live_spectrum_of_the_pad_on_air() {
+        let mut mixer = Mixer::default();
+        mixer.trigger(1, Arc::new(tone_at(1_000.0, 1.0)), 1.0, 0.0, 1.0);
+        mixer.set_current_looping(true);
+        // Skip the filter settling transient, then fill the capture window.
+        mixer.render(&mut vec![0.0f32; 96 * 2], 2, 48_000);
+        mixer.render(&mut vec![0.0f32; SPECTRUM_CAPTURE_SIZE * 2], 2, 48_000);
+
+        let (samples, rate) = mixer
+            .spectrum
+            .get(&1)
+            .map(SpectrumCapture::snapshot)
+            .expect("a pad on air keeps a spectrum capture");
+        assert_eq!(rate, 48_000);
+        assert_eq!(samples.len(), SPECTRUM_CAPTURE_SIZE);
+        let energy = samples.iter().map(|s| s * s).sum::<f32>();
+        assert!(energy > 10.0, "the capture holds the tone, got {energy}");
+
+        // A deep cut at the tone's frequency must show up in the same window.
+        mixer.set_sound_eq(1, {
+            let mut bands = default_eq_bands();
+            bands[2] = EqBand::new(1_000.0, -12.0, 1.0);
+            bands
+        });
+        mixer.render(&mut vec![0.0f32; SPECTRUM_CAPTURE_SIZE * 2], 2, 48_000);
+        let (cut, _) = mixer
+            .spectrum
+            .get(&1)
+            .map(SpectrumCapture::snapshot)
+            .expect("the capture survives an EQ retune");
+        let cut_energy = cut.iter().map(|s| s * s).sum::<f32>();
+        assert!(
+            cut_energy < energy * 0.35,
+            "the live spectrum must reflect the cut: {energy} -> {cut_energy}"
+        );
+
+        // When the pad ends, the spectrum goes with it.
+        mixer.stop_all();
+        assert!(
+            mixer.spectrum.get(&1).is_none(),
+            "a stopped pad leaves no stale capture"
+        );
     }
 
     fn write_test_wav(path: &Path) {

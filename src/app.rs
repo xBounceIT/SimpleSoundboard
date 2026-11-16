@@ -23,8 +23,9 @@ use smol::Timer;
 use crate::{
     audio::{self, AudioEngine, DeviceChoice, TransportSnapshot},
     model::{
-        KeyShortcut, MAX_PLAYBACK_SPEED, MAX_SOUND_VOLUME, MIN_PLAYBACK_SPEED, Sound, SoundId,
-        SoundStatus, format_percent, is_supported_audio, normalize_playback_speed, sound_id,
+        EqBand, EqBands, KeyShortcut, MAX_PLAYBACK_SPEED, MAX_SOUND_VOLUME, MIN_PLAYBACK_SPEED,
+        Sound, SoundId, SoundStatus, default_eq_bands, format_percent, is_supported_audio,
+        normalize_eq_bands, normalize_playback_speed, sound_id, EQ_MAX_Q, EQ_MIN_Q,
     },
     update::{self, AvailableUpdate},
 };
@@ -122,7 +123,7 @@ struct PersistedState {
     polyphonic: Option<bool>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedSound {
     path: String,
     /// Stable pad identity. Missing in states written before duplicate files
@@ -134,6 +135,9 @@ struct PersistedSound {
     /// Playback rate for this pad, from `0.25` to `2.0`.
     #[serde(default = "default_playback_speed")]
     playback_speed: f32,
+    /// The five EQ bells of the pad, missing in older states.
+    #[serde(default)]
+    eq: Option<EqBands>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -200,6 +204,13 @@ struct WaveformHover {
     sound_id: SoundId,
     /// Position inside the clip, from 0 to 1.
     ratio: f32,
+}
+
+/// An EQ node drag in progress: which pad, which bell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EqDrag {
+    sound_id: SoundId,
+    band: usize,
 }
 
 /// Categories of the settings page, shown one per row on the left.
@@ -550,6 +561,11 @@ pub struct SoundboardApp {
     /// tile so a click anywhere else can dismiss the editor.
     volume_edit_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 
+    /// The EQ node being dragged, if any.
+    eq_drag: Option<EqDrag>,
+    /// The EQ node under the pointer, highlighted in the panel.
+    eq_hover: Option<usize>,
+
     rename_target: Option<SoundId>,
     rename_input: Entity<InputState>,
     trim_target: Option<SoundId>,
@@ -787,6 +803,7 @@ impl SoundboardApp {
             }
             sound.trim_start = saved.trim_start.unwrap_or(0.0).max(0.0);
             sound.trim_end = saved.trim_end.unwrap_or(0.0).max(0.0);
+            sound.eq = normalize_eq_bands(saved.eq.as_ref());
             sound.shortcut = saved.shortcut.clone();
             sound.status = SoundStatus::Loading;
             sounds.push(sound);
@@ -872,6 +889,8 @@ impl SoundboardApp {
             volume_target: None,
             volume_input,
             volume_edit_bounds: Rc::new(Cell::new(None)),
+            eq_drag: None,
+            eq_hover: None,
             trim_target: None,
             trim_start_pct: 0.0,
             trim_end_pct: 100.0,
@@ -1071,6 +1090,15 @@ impl SoundboardApp {
             .collect();
         for (id, speed) in initial_speeds {
             app.attach_speed_slider(id, speed, window, cx);
+        }
+
+        let initial_eqs: Vec<(SoundId, EqBands)> = app
+            .sounds
+            .iter()
+            .map(|sound| (sound.id, sound.eq))
+            .collect();
+        for (id, bands) in initial_eqs {
+            app.audio.set_sound_eq(id, bands);
         }
 
         if !app.sounds.is_empty() {
@@ -1342,6 +1370,99 @@ impl SoundboardApp {
         }
         sound.playback_speed = speed;
         self.audio.set_playback_speed(id, speed);
+        cx.notify();
+    }
+
+    /// Move one EQ node of a pad: a drag on the panel hands over the new
+    /// position and the mixer re-tunes the clip already on air.
+    fn apply_sound_eq_band(
+        &mut self,
+        id: SoundId,
+        band: usize,
+        freq: f32,
+        gain_db: f32,
+        q: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sound) = self.sounds.iter_mut().find(|sound| sound.id == id) else {
+            return;
+        };
+        let Some(slot) = sound.eq.get_mut(band) else {
+            return;
+        };
+        let next = EqBand::new(freq, gain_db, q);
+        if *slot == next {
+            return;
+        }
+        *slot = next;
+        self.audio.set_sound_eq(id, sound.eq);
+        cx.notify();
+    }
+
+    /// Drag an EQ node vertically and horizontally: up/down sets the gain,
+    /// left/right moves the bell along the frequency axis.
+    fn update_sound_eq_drag(&mut self, freq: f32, gain_db: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.eq_drag else {
+            return;
+        };
+        let q = self
+            .sounds
+            .iter()
+            .find(|sound| sound.id == drag.sound_id)
+            .and_then(|sound| sound.eq.get(drag.band))
+            .map(|band| band.q)
+            .unwrap_or(1.0);
+        self.apply_sound_eq_band(drag.sound_id, drag.band, freq, gain_db, q, cx);
+    }
+
+    /// Widen or narrow the bell under the pointer. Scrolling up focuses the
+    /// node (higher Q), scrolling down spreads it over its neighbours.
+    fn adjust_sound_eq_width(&mut self, id: SoundId, band: usize, steps: f32, cx: &mut Context<Self>) {
+        let Some(sound) = self.sounds.iter_mut().find(|sound| sound.id == id) else {
+            return;
+        };
+        let Some(node) = sound.eq.get(band).copied() else {
+            return;
+        };
+        let q = (node.q * 1.25f32.powf(steps.clamp(-8.0, 8.0))).clamp(EQ_MIN_Q, EQ_MAX_Q);
+        if (q - node.q).abs() < f32::EPSILON {
+            return;
+        }
+        self.apply_sound_eq_band(id, band, node.freq, node.gain_db, q, cx);
+    }
+
+    fn reset_sound_eq(&mut self, id: SoundId, cx: &mut Context<Self>) {
+        let Some(sound) = self.sounds.iter_mut().find(|sound| sound.id == id) else {
+            return;
+        };
+        if sound.eq == default_eq_bands() {
+            return;
+        }
+        sound.eq = default_eq_bands();
+        self.audio.set_sound_eq(id, sound.eq);
+        self.save_state();
+        cx.notify();
+    }
+
+    fn begin_eq_drag(&mut self, id: SoundId, band: usize, cx: &mut Context<Self>) {
+        self.eq_drag = Some(EqDrag { sound_id: id, band });
+        self.eq_hover = Some(band);
+        cx.notify();
+    }
+
+    /// The drag ends: persist the shaped nodes with the rest of the pad.
+    fn end_eq_drag(&mut self, cx: &mut Context<Self>) {
+        if self.eq_drag.take().is_some() {
+            self.save_state();
+        }
+        cx.notify();
+    }
+
+    fn set_eq_hover(&mut self, band: Option<usize>, cx: &mut Context<Self>) {
+        if self.eq_drag.is_some() || self.eq_hover == band {
+            return;
+        }
+        self.eq_hover = band;
         cx.notify();
     }
 
@@ -3113,6 +3234,11 @@ impl SoundboardApp {
         self.sounds.remove(index);
         self.volume_sliders.remove(&id);
         self.speed_sliders.remove(&id);
+        self.audio.remove_sound_eq(id);
+        if self.eq_drag.is_some_and(|drag| drag.sound_id == id) {
+            self.eq_drag = None;
+        }
+        self.eq_hover = None;
         self.pending_trims.retain(|pending| *pending != id);
         let rename_open = self.rename_target == Some(id);
         let trim_open = self.trim_target == Some(id);
@@ -3192,6 +3318,7 @@ impl SoundboardApp {
                     id: Some(sound.id),
                     volume: sound.volume,
                     playback_speed: sound.playback_speed,
+                    eq: Some(sound.eq),
                     title: Some(sound.title.to_string()),
                     trim_start: Some(sound.trim_start),
                     trim_end: Some(sound.trim_end),
@@ -3544,7 +3671,7 @@ mod tests {
         waveform_bar_filled, waveform_ratio, waveform_seek_ratio,
     };
     use crate::audio::DeviceChoice;
-    use crate::model::PLAYBACK_SPEEDS;
+    use crate::model::{EqBand, PLAYBACK_SPEEDS, default_eq_bands, normalize_eq_bands};
     use gpui_kit::{Bounds, point, px, size};
     use std::path::Path;
 
@@ -3774,6 +3901,7 @@ mod tests {
                     trim_start: Some(1.0),
                     trim_end: Some(2.0),
                     shortcut: None,
+                    ..PersistedSound::default()
                 },
                 PersistedSound {
                     path: "clip.mp3".into(),
@@ -3784,6 +3912,7 @@ mod tests {
                     trim_start: Some(4.0),
                     trim_end: Some(5.0),
                     shortcut: None,
+                    ..PersistedSound::default()
                 },
             ],
             selected_id: Some(12),
@@ -3885,6 +4014,7 @@ mod tests {
                 trim_start: None,
                 trim_end: None,
                 shortcut: None,
+                ..PersistedSound::default()
             }],
             ..PersistedState::default()
         };
@@ -3896,6 +4026,29 @@ mod tests {
         let legacy: PersistedSound =
             serde_json::from_str(r#"{"path":"clip.mp3"}"#).expect("parse legacy sound");
         assert_eq!(legacy.playback_speed, 1.0);
+    }
+
+    #[test]
+    fn pad_eq_round_trips_through_saved_state() {
+        let mut bands = default_eq_bands();
+        bands[0] = EqBand::new(120.0, 4.5, 0.8);
+        let state = PersistedState {
+            sounds: vec![PersistedSound {
+                path: "clip.mp3".into(),
+                eq: Some(bands),
+                ..PersistedSound::default()
+            }],
+            ..PersistedState::default()
+        };
+        let text = serde_json::to_string(&state).expect("serialize state");
+        let parsed: PersistedState = serde_json::from_str(&text).expect("parse state");
+        assert_eq!(parsed.sounds[0].eq, Some(bands));
+
+        // States written before the EQ panel existed open with flat nodes.
+        let legacy: PersistedSound =
+            serde_json::from_str(r#"{"path":"clip.mp3"}"#).expect("parse legacy sound");
+        assert_eq!(legacy.eq, None);
+        assert_eq!(normalize_eq_bands(legacy.eq.as_ref()), default_eq_bands());
     }
 
     #[test]

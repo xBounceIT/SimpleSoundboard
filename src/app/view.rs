@@ -18,11 +18,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent, CursorStyle,
-    ExternalPaths, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ExternalPaths, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Pixels,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder,
     Render, ScrollDelta, ScrollEvent, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, canvas, div, point,
-    prelude::FluentBuilder as _, px, quad, relative, rems, size, transparent_black,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowControlArea, canvas,
+    div, point, prelude::FluentBuilder as _, px, quad, relative, rems, size, transparent_black,
 };
 
 use super::{
@@ -32,8 +32,9 @@ use super::{
 };
 use crate::{
     model::{
-        Sound, SoundId, SoundStatus, format_duration, format_percent, format_playback_speed,
-        format_time_precise, normalize_peak, peak_to_db,
+        EqBand, EqBands, Sound, SoundId, SoundStatus, EQ_MAX_FREQ, EQ_MAX_GAIN_DB, EQ_MIN_FREQ,
+        EQ_MIN_GAIN_DB, default_eq_bands, format_duration, format_eq_frequency, format_eq_gain,
+        format_percent, format_playback_speed, format_time_precise, normalize_peak, peak_to_db,
     },
     theme::{BODY_FONT, DISPLAY_FONT, MONO_FONT, Palette, palette},
     update,
@@ -1672,6 +1673,64 @@ impl SoundboardApp {
         } else {
             div().into_any_element()
         };
+        let eq_active = sound.eq_is_active();
+        let eq_control = if renaming {
+            div().into_any_element()
+        } else {
+            let eq_trigger = Button::new(("pad-eq", id))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(if eq_active { p.console_hi } else { p.tile })
+                        .foreground(if eq_active { p.amber } else { p.cream_muted })
+                        .hover(p.tile_hover)
+                        .active(p.tile_active),
+                )
+                .small()
+                .px_1()
+                .w(px(32.0))
+                .rounded(cx.theme().radius)
+                .tab_stop(false)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(if eq_active { p.amber } else { p.cream_muted })
+                        .child("EQ"),
+                )
+                .accessibility_label(if eq_active {
+                    "Pad equalizer, shaping the sound"
+                } else {
+                    "Pad equalizer"
+                })
+                .tooltip("Pad EQ");
+            let eq_bounds: Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>> = Rc::new(Cell::new(None));
+            let app = app.clone();
+            let eq_bands = sound.eq;
+            let eq_focus = self
+                .eq_drag
+                .filter(|drag| drag.sound_id == id)
+                .map(|drag| drag.band)
+                .or(self.eq_hover);
+            let eq_dragging = self.eq_drag.is_some_and(|drag| drag.sound_id == id);
+            Popover::new(("pad-eq-popover", id))
+                .anchor(Anchor::BottomCenter)
+                .arrow(true)
+                .trigger(eq_trigger)
+                .content(move |_, _, _| {
+                    render_eq_panel(
+                        id,
+                        eq_bands,
+                        app.clone(),
+                        eq_bounds.clone(),
+                        eq_focus,
+                        eq_dragging,
+                    )
+                })
+                .into_any_element()
+        };
         let content = div()
             .size_full()
             .p_4()
@@ -1925,6 +1984,7 @@ impl SoundboardApp {
                             }),
                     )
                     .child(speed_control)
+                    .child(eq_control)
                     .child(if renaming {
                         h_flex()
                             .gap_1()
@@ -4023,12 +4083,589 @@ fn vu_meter(level_l: f32, level_r: f32) -> impl IntoElement {
     .h_32()
 }
 
+/// Diameter of the pointer reach around an EQ node, in px.
+const EQ_NODE_REACH: f32 = 18.0;
+
+/// Height of the pad EQ graph, in px.
+const EQ_GRAPH_HEIGHT: f32 = 116.0;
+
+/// Length of the sample window the EQ panel's live spectrum is computed
+/// from, in samples: about 43 ms at 48 kHz.
+const SPECTRUM_SIZE: usize = 2048;
+
+/// A spectrum bar at or below this decibel count reads as silence.
+const SPECTRUM_FLOOR_DB: f32 = -54.0;
+
+/// The pad equalizer panel shown under the pad's EQ button.
+///
+/// Five bell nodes sit on a log frequency axis. Dragging a node up or down
+/// raises or cuts that portion of the sound, dragging sideways moves the bell
+/// along the axis, and the scroll wheel sets how wide the bell is, the way a
+/// music editor's parametric EQ does.
+fn render_eq_panel(
+    id: SoundId,
+    bands: EqBands,
+    app: WeakEntity<SoundboardApp>,
+    bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    focus: Option<usize>,
+    dragging: bool,
+) -> AnyElement {
+    let p = palette();
+    let focus_band = focus
+        .and_then(|band| bands.get(band).copied())
+        .unwrap_or_else(|| default_eq_bands()[2]);
+
+    let graph = div()
+        .relative()
+        .w_full()
+        .h(px(EQ_GRAPH_HEIGHT))
+        .rounded(px(6.0))
+        .bg(p.meter_face)
+        .border_1()
+        .border_color(p.console_line)
+        .cursor(if dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::PointingHand
+        })
+        .on_mouse_down(MouseButton::Left, {
+            let app = app.clone();
+            let bounds_cell = bounds_cell.clone();
+            move |event: &MouseDownEvent, _, cx| {
+                let Some(bounds) = bounds_cell.get() else {
+                    return;
+                };
+                let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
+                let Some(band) = eq_node_at(&bands, x, f32::from(bounds.size.width)) else {
+                    return;
+                };
+                let _ = app.update(cx, |this, cx| this.begin_eq_drag(id, band, cx));
+            }
+        })
+        .on_mouse_move({
+            let app = app.clone();
+            let bounds_cell = bounds_cell.clone();
+            move |event: &MouseMoveEvent, _, cx| {
+                let Some(bounds) = bounds_cell.get() else {
+                    return;
+                };
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                let dragging = app
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).eq_drag.is_some_and(|d| d.sound_id == id));
+                if dragging && event.pressed_button == Some(MouseButton::Left) {
+                    let x = (f32::from(event.position.x) - f32::from(bounds.origin.x))
+                        .clamp(0.0, width);
+                    let y = (f32::from(event.position.y) - f32::from(bounds.origin.y))
+                        .clamp(0.0, height);
+                    let _ = app.update(cx, |this, cx| {
+                        this.update_sound_eq_drag(
+                            eq_x_to_freq(x, width),
+                            eq_y_to_gain(y, height),
+                            cx,
+                        )
+                    });
+                } else {
+                    let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
+                    let _ = app.update(cx, |this, cx| {
+                        this.set_eq_hover(eq_node_at(&bands, x, width), cx)
+                    });
+                }
+            }
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let app = app.clone();
+            move |_, _, cx| {
+                let _ = app.update(cx, |this, cx| this.end_eq_drag(cx));
+            }
+        })
+        .on_scroll({
+            let app = app.clone();
+            let bounds_cell = bounds_cell.clone();
+            move |event: &ScrollEvent, _, cx| {
+                let Some(bounds) = bounds_cell.get() else {
+                    return;
+                };
+                // A wheel notch reports ~3 lines or ~40 px: both should widen
+                // the bell by a clearly audible step, not a crawl.
+                let steps = match event.delta {
+                    ScrollDelta::Lines(delta) => delta.x + delta.y,
+                    ScrollDelta::Pixels(delta) => (f32::from(delta.x) + f32::from(delta.y)) / 40.0,
+                };
+                if steps.abs() < f32::EPSILON {
+                    return;
+                }
+                let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
+                let Some(band) = eq_node_at(&bands, x, f32::from(bounds.size.width)) else {
+                    return;
+                };
+                let _ = app.update(cx, |this, cx| {
+                    this.adjust_sound_eq_width(id, band, steps, cx)
+                });
+            }
+        })
+        .child(
+            canvas(
+                move |_, _, _| {},
+                {
+                    let app = app.clone();
+                    move |bounds, _, window, cx| {
+                        bounds_cell.set(Some(bounds));
+                        paint_eq_graph(
+                            id, &bands, bounds, focus, dragging, &app, window, cx, p,
+                        );
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+
+    let readout_color = if focus_band.is_active() { p.amber } else { p.cream_muted };
+    v_flex()
+        .w(px(300.0))
+        .gap_2()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(p.cream_muted)
+                        .child("PAD EQ"),
+                )
+                .child(
+                    Button::new(("pad-eq-reset", id))
+                        .ghost()
+                        .small()
+                        .px_1()
+                        .tab_stop(false)
+                        .icon(Icon::new(AppIcon::RotateCcw).size_3())
+                        .accessibility_label("Reset the equalizer")
+                        .tooltip("Reset")
+                        .on_click({
+                            let app = app.clone();
+                            move |_, _, cx| {
+                                let _ =
+                                    app.update(cx, |this, cx| this.reset_sound_eq(id, cx));
+                            }
+                        }),
+                ),
+        )
+        .child(graph)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .child(
+                    div().text_color(readout_color).child(format!(
+                        "{} · {} · Q {:.1}",
+                        format_eq_frequency(focus_band.freq),
+                        format_eq_gain(focus_band.gain_db),
+                        focus_band.q
+                    )),
+                )
+                .child(div().text_color(p.cream_muted.opacity(0.8)).child("drag · scroll")),
+        )
+        .into_any_element()
+}
+
+/// Draw the EQ graph: the grid, the response curve of the bells in series and
+/// the draggable nodes. While a node is being dragged the graph also listens
+/// window-wide, so the drag keeps working when the pointer leaves the panel.
+fn paint_eq_graph(
+    id: SoundId,
+    bands: &EqBands,
+    bounds: Bounds<Pixels>,
+    focus: Option<usize>,
+    dragging: bool,
+    app: &WeakEntity<SoundboardApp>,
+    window: &mut Window,
+    cx: &mut App,
+    p: &Palette,
+) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let origin_x = f32::from(bounds.origin.x);
+    let origin_y = f32::from(bounds.origin.y);
+
+    paint_eq_spectrum(id, app, cx, bounds, window, p);
+
+    if dragging {
+        let app_move = app.clone();
+        let app_up = app.clone();
+        let graph_bounds = bounds;
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase.bubble() && event.pressed_button == Some(MouseButton::Left) {
+                let width = f32::from(graph_bounds.size.width);
+                let height = f32::from(graph_bounds.size.height);
+                let x = (f32::from(event.position.x) - f32::from(graph_bounds.origin.x))
+                    .clamp(0.0, width);
+                let y = (f32::from(event.position.y) - f32::from(graph_bounds.origin.y))
+                    .clamp(0.0, height);
+                let _ = app_move.update(cx, |this, cx| {
+                    this.update_sound_eq_drag(eq_x_to_freq(x, width), eq_y_to_gain(y, height), cx)
+                });
+            }
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase.bubble() && event.button == MouseButton::Left {
+                let _ = app_up.update(cx, |this, cx| this.end_eq_drag(cx));
+            }
+        });
+    }
+
+    // ±6 dB guides, then the 0 dB line they sit around.
+    for gain in [6.0, -6.0] {
+        let y = origin_y + eq_gain_to_y(gain, height);
+        window.paint_quad(quad(
+            Bounds::new(point(px(origin_x), px(y - 0.5)), size(px(width), px(1.0))),
+            px(0.0),
+            p.cream_muted.opacity(0.10),
+            px(0.0),
+            transparent_black(),
+            Default::default(),
+        ));
+    }
+    let mid_y = origin_y + eq_gain_to_y(0.0, height);
+    window.paint_quad(quad(
+        Bounds::new(point(px(origin_x), px(mid_y - 0.5)), size(px(width), px(1.0))),
+        px(0.0),
+        p.cream_muted.opacity(0.30),
+        px(0.0),
+        transparent_black(),
+        Default::default(),
+    ));
+
+    // A faint guide under every node shows where its bell sits.
+    for band in bands {
+        let x = origin_x + eq_freq_to_x(band.freq, width);
+        window.paint_quad(quad(
+            Bounds::new(point(px(x - 0.5), px(origin_y)), size(px(1.0), px(height))),
+            px(0.0),
+            p.cream_muted.opacity(0.10),
+            px(0.0),
+            transparent_black(),
+            Default::default(),
+        ));
+    }
+
+    // The combined response of the bells, sampled twice per pixel.
+    let mut curve = PathBuilder::stroke(px(1.6));
+    let mut step = 0.0f32;
+    while step <= width {
+        let freq = eq_x_to_freq(step, width);
+        let db = eq_response_db(bands, freq);
+        let y = eq_gain_to_y(db, height).clamp(1.0, height - 1.0);
+        let sample = point(px(origin_x + step), px(origin_y + y));
+        if step == 0.0 {
+            curve.move_to(sample);
+        } else {
+            curve.line_to(sample);
+        }
+        step += 2.0;
+    }
+    let flat = bands.iter().all(|band| !band.is_active());
+    if let Ok(path) = curve.build() {
+        window.paint_path(path, if flat { p.cream_muted.opacity(0.6) } else { p.blue });
+    }
+
+    for (index, band) in bands.iter().enumerate() {
+        let x = origin_x + eq_freq_to_x(band.freq, width);
+        let y = origin_y + eq_gain_to_y(band.gain_db, height);
+        let focused = focus == Some(index);
+        let diameter = if focused { 14.0 } else { 10.0 };
+        if focused {
+            let ring = diameter + 8.0;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(x - ring / 2.0), px(y - ring / 2.0)),
+                    size(px(ring), px(ring)),
+                ),
+                px(ring / 2.0),
+                if dragging { p.blue.opacity(0.25) } else { p.blue.opacity(0.15) },
+                px(0.0),
+                transparent_black(),
+                Default::default(),
+            ));
+        }
+        window.paint_quad(quad(
+            Bounds::new(
+                point(px(x - diameter / 2.0), px(y - diameter / 2.0)),
+                size(px(diameter), px(diameter)),
+            ),
+            px(diameter / 2.0),
+            if band.is_active() { p.amber } else { p.cream.opacity(0.85) },
+            px(1.5),
+            p.meter_face,
+            Default::default(),
+        ));
+    }
+}
+
+/// Draw the pad's live spectrum behind the EQ nodes.
+///
+/// The mixer keeps a rolling window of each pad's rendered samples, post-EQ:
+/// a short FFT turns it into magnitudes and one translucent bar is painted
+/// for every few pixels of the log frequency axis, so the bells are aimed at
+/// what is actually sounding.
+fn paint_eq_spectrum(
+    id: SoundId,
+    app: &WeakEntity<SoundboardApp>,
+    cx: &mut App,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    p: &Palette,
+) {
+    let Some((samples, rate)) = app
+        .upgrade()
+        .and_then(|view| view.read(cx).audio.spectrum_capture(id))
+        .filter(|(samples, _)| samples.len() >= SPECTRUM_SIZE)
+    else {
+        return;
+    };
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let origin_x = f32::from(bounds.origin.x);
+    let origin_y = f32::from(bounds.origin.y);
+    let start = samples.len() - SPECTRUM_SIZE;
+    let mags = spectrum_magnitudes(&samples[start..]);
+    let bin_hz = rate as f32 / SPECTRUM_SIZE as f32;
+    let last_bin = mags.len().saturating_sub(1);
+
+    let bar_px = 4.0;
+    let mut x = 0.0f32;
+    while x < width {
+        let hi_x = (x + bar_px).min(width);
+        let lo = eq_x_to_freq(x, width);
+        let hi = eq_x_to_freq(hi_x, width);
+        let first = (lo / bin_hz).floor().max(1.0) as usize;
+        let last = ((hi / bin_hz).ceil() as usize).min(last_bin);
+        let mut db = SPECTRUM_FLOOR_DB;
+        for bin in first..=last {
+            db = db.max(mags[bin]);
+        }
+        if db > SPECTRUM_FLOOR_DB + 0.5 {
+            let t = ((db - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB).clamp(0.0, 1.0);
+            let bar_h = t * height;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(origin_x + x), px(origin_y + height - bar_h)),
+                    size(px(bar_px - 1.0), px(bar_h)),
+                ),
+                px(0.0),
+                p.blue.opacity(0.16),
+                px(0.0),
+                transparent_black(),
+                Default::default(),
+            ));
+        }
+        x += bar_px;
+    }
+}
+
+/// Magnitudes of a short window in dB per FFT bin, normalized so a
+/// full-scale sine peaks at 0 dB. A Hann window limits the leakage between
+/// neighbouring bins.
+fn spectrum_magnitudes(samples: &[f32]) -> Vec<f32> {
+    let n = samples.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut real: Vec<f32> = samples
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| {
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * index as f32 / n as f32).cos();
+            sample * w
+        })
+        .collect();
+    let mut imag = vec![0.0f32; n];
+    fft_in_place(&mut real, &mut imag);
+    // A Hann window halves the amplitude: a full-scale sine lands on n/4.
+    let scale = n as f32 / 4.0;
+    real.iter()
+        .zip(imag)
+        .map(|(re, im)| {
+            let mag = (re * re + im * im).sqrt() / scale;
+            20.0 * mag.max(1e-6).log10()
+        })
+        .collect()
+}
+
+/// In-place radix-2 FFT over separate real and imaginary parts.
+fn fft_in_place(real: &mut [f32], imag: &mut [f32]) {
+    let n = real.len();
+    debug_assert!(n.is_power_of_two());
+    if n < 2 {
+        return;
+    }
+    // Bit-reversal permutation first, then the butterfly stages.
+    let mut rev = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while rev & bit != 0 {
+            rev ^= bit;
+            bit >>= 1;
+        }
+        rev |= bit;
+        if i < rev {
+            real.swap(i, rev);
+            imag.swap(i, rev);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = -std::f32::consts::TAU / len as f32;
+        let twiddle = (angle.cos(), angle.sin());
+        for start in (0..n).step_by(len) {
+            let mut weight = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let even = start + k;
+                let odd = even + len / 2;
+                let (wr, wi) = weight;
+                let tr = real[odd] * wr - imag[odd] * wi;
+                let ti = real[odd] * wi + imag[odd] * wr;
+                real[odd] = real[even] - tr;
+                imag[odd] = imag[even] - ti;
+                real[even] += tr;
+                imag[even] += ti;
+                weight = (
+                    weight.0 * twiddle.0 - weight.1 * twiddle.1,
+                    weight.0 * twiddle.1 + weight.1 * twiddle.0,
+                );
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Horizontal position of a node on the log frequency axis.
+fn eq_freq_to_x(freq: f32, width: f32) -> f32 {
+    let lo = EQ_MIN_FREQ.log10();
+    let hi = EQ_MAX_FREQ.log10();
+    let span = (hi - lo).max(f32::EPSILON);
+    let t = (freq.clamp(EQ_MIN_FREQ, EQ_MAX_FREQ).log10() - lo) / span;
+    t * width.max(1.0)
+}
+
+/// Frequency under a horizontal position, the inverse of [`eq_freq_to_x`].
+fn eq_x_to_freq(x: f32, width: f32) -> f32 {
+    let span = (EQ_MAX_FREQ.log10() - EQ_MIN_FREQ.log10()).max(f32::EPSILON);
+    let t = (x / width.max(1.0)).clamp(0.0, 1.0);
+    10f32.powf(EQ_MIN_FREQ.log10() + span * t)
+}
+
+/// Vertical position of a gain: the top of the graph is the full boost.
+fn eq_gain_to_y(gain_db: f32, height: f32) -> f32 {
+    let span = EQ_MAX_GAIN_DB - EQ_MIN_GAIN_DB;
+    let t = (gain_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB) - EQ_MIN_GAIN_DB) / span.max(f32::EPSILON);
+    (1.0 - t) * height.max(1.0)
+}
+
+/// Gain under a vertical position, the inverse of [`eq_gain_to_y`].
+fn eq_y_to_gain(y: f32, height: f32) -> f32 {
+    let span = EQ_MAX_GAIN_DB - EQ_MIN_GAIN_DB;
+    let t = (y / height.max(1.0)).clamp(0.0, 1.0);
+    EQ_MAX_GAIN_DB - span * t
+}
+
+/// The node whose handle sits within [`EQ_NODE_REACH`] of `x`, nearest first.
+fn eq_node_at(bands: &EqBands, x: f32, width: f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (index, band) in bands.iter().enumerate() {
+        let distance = (x - eq_freq_to_x(band.freq, width)).abs();
+        if distance <= EQ_NODE_REACH && best.is_none_or(|(_, closest)| distance < closest) {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Combined magnitude of the bells at `freq`, in dB, for the panel curve.
+///
+/// The graph is a picture, not the mixer: a nominal 48 kHz rate keeps the
+/// biquad maths deterministic across output devices.
+fn eq_response_db(bands: &EqBands, freq: f32) -> f32 {
+    const NOMINAL_RATE: f32 = 48_000.0;
+    let mut total = 0.0f32;
+    for band in bands {
+        if band.is_active() {
+            total += peaking_response_db(band, freq, NOMINAL_RATE);
+        }
+    }
+    total.clamp(EQ_MIN_GAIN_DB - 6.0, EQ_MAX_GAIN_DB + 6.0)
+}
+
+/// Magnitude of one peaking biquad at `freq`, in dB.
+fn peaking_response_db(band: &EqBand, freq: f32, sample_rate: f32) -> f32 {
+    let omega0 = std::f32::consts::TAU * band.freq / sample_rate;
+    let alpha = omega0.sin() / (2.0 * band.q);
+    let a = 10f32.powf(band.gain_db / 40.0);
+    let cos0 = omega0.cos();
+    let a0 = 1.0 + alpha / a;
+    let b0 = (1.0 + alpha * a) / a0;
+    let b1 = (-2.0 * cos0) / a0;
+    let b2 = (1.0 - alpha * a) / a0;
+    let a1 = (-2.0 * cos0) / a0;
+    let a2 = (1.0 - alpha / a) / a0;
+
+    let omega = std::f32::consts::TAU * freq / sample_rate;
+    let cos = omega.cos();
+    let sin = -omega.sin();
+    let cos2 = cos * cos - sin * sin;
+    let sin2 = 2.0 * cos * sin;
+    let num_r = b0 + b1 * cos + b2 * cos2;
+    let num_i = b1 * sin + b2 * sin2;
+    let den_r = 1.0 + a1 * cos + a2 * cos2;
+    let den_i = a1 * sin + a2 * sin2;
+    10.0 * ((num_r * num_r + num_i * num_i) / (den_r * den_r + den_i * den_i)).log10()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        WAVEFORM_BAR_GAP, WAVEFORM_BAR_MIN_WIDTH, WAVEFORM_INSET_X, fit_peaks, peak_bars,
-        waveform_bar_capacity,
+        SPECTRUM_FLOOR_DB, SPECTRUM_SIZE, WAVEFORM_BAR_GAP, WAVEFORM_BAR_MIN_WIDTH,
+        WAVEFORM_INSET_X, fit_peaks, peak_bars, spectrum_magnitudes, waveform_bar_capacity,
     };
+
+    #[test]
+    fn the_spectrum_finds_the_bin_of_a_sine_tone() {
+        let rate = 48_000.0f32;
+        let samples: Vec<f32> = (0..SPECTRUM_SIZE)
+            .map(|index| (std::f32::consts::TAU * 1_000.0 * index as f32 / rate).sin())
+            .collect();
+        let mags = spectrum_magnitudes(&samples);
+        let expected = 1_000.0 / (rate / SPECTRUM_SIZE as f32);
+        let (bin, db) = mags[..SPECTRUM_SIZE / 2]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(bin, db)| (bin, *db))
+            .expect("half the bins always exist");
+        assert!(
+            (bin as f32 - expected).abs() < 2.0,
+            "the peak bin {bin} should sit near {expected}"
+        );
+        assert!(
+            (-2.0..=0.5).contains(&db),
+            "a full-scale sine reads near 0 dB, got {db}"
+        );
+    }
+
+    #[test]
+    fn silence_reads_below_the_spectrum_floor() {
+        let mags = spectrum_magnitudes(&vec![0.0f32; SPECTRUM_SIZE]);
+        assert!(
+            mags.iter().all(|db| *db < SPECTRUM_FLOOR_DB + 0.5),
+            "silence must not paint spectrum bars"
+        );
+    }
 
     #[test]
     fn narrow_pads_fit_the_waveform_inside_the_tile() {
