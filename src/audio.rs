@@ -23,7 +23,7 @@ use symphonia::core::{
 };
 
 use crate::model::{
-    MAX_SOUND_VOLUME, SoundId, EqBands, EQ_BAND_COUNT, eq_is_active, normalize_eq_bands,
+    EQ_BAND_COUNT, EqBands, MAX_SOUND_VOLUME, SoundId, eq_is_active, normalize_eq_bands,
     normalize_playback_speed,
 };
 
@@ -342,7 +342,7 @@ impl MonitorRing {
             self.source_rate = source_rate;
         }
         let max_frames = (source_rate as f32 * MONITOR_MAX_SECONDS) as usize;
-        for frame in interleaved.chunks_exact(2) {
+        for frame in interleaved.as_chunks::<2>().0 {
             if self.frames.len() >= max_frames.max(2) {
                 self.frames.pop_front();
             }
@@ -372,7 +372,7 @@ impl MonitorRing {
         }
 
         let step = self.source_rate as f32 / target_rate as f32;
-        for frame in output.chunks_exact_mut(2) {
+        for frame in output.as_chunks_mut::<2>().0 {
             if self.frames.len() < 2 {
                 frame[0] = 0.0;
                 frame[1] = 0.0;
@@ -827,9 +827,8 @@ impl Mixer {
         self.mic_level = (self.mic_level * 0.90).min(2.0);
 
         self.voices.retain(|voice| !voice.finished);
-        self.spectrum.retain(|sound_id, _| {
-            self.voices.iter().any(|voice| voice.sound_id == *sound_id)
-        });
+        self.spectrum
+            .retain(|sound_id, _| self.voices.iter().any(|voice| voice.sound_id == *sound_id));
         self.refresh_current();
     }
 
@@ -1247,7 +1246,8 @@ where
                     &stereo[..stereo_len]
                 };
 
-                for (out_frame, source) in data.chunks_mut(channels).zip(program.chunks_exact(2)) {
+                for (out_frame, source) in data.chunks_mut(channels).zip(program.as_chunks::<2>().0)
+                {
                     let left = source[0].clamp(-1.0, 1.0);
                     let right = source[1].clamp(-1.0, 1.0);
                     if channels == 1 {
@@ -1300,7 +1300,7 @@ where
 
                 for (out_frame, source) in data
                     .chunks_mut(channels)
-                    .zip(stereo[..stereo_len].chunks_exact(2))
+                    .zip(stereo[..stereo_len].as_chunks::<2>().0)
                 {
                     let left = source[0].clamp(-1.0, 1.0);
                     let right = source[1].clamp(-1.0, 1.0);
@@ -1446,7 +1446,7 @@ pub fn looks_virtual(name: &str) -> bool {
 
 /// Decode an audio file to stereo f32, plus a compact peak waveform for the UI.
 ///
-/// This is intentionally independent from GPUI so it can run on the background
+/// This is intentionally independent from the UI so it can run on the background
 /// executor without holding up a frame.
 pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
     let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
@@ -1481,6 +1481,28 @@ pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
         .context("Unsupported audio codec")?;
 
     let mut stereo = Vec::<f32>::new();
+    // Reserve from the file size over the encoded bytes-per-frame, so a
+    // multi-minute WAV lands in a right-sized buffer instead of doubling
+    // its way there (and copying again at the final Arc conversion). This
+    // is an estimate only — compressed formats simply reserve less.
+    {
+        let channels = codec_params
+            .channels
+            .as_ref()
+            .map(|channels| channels.count())
+            .unwrap_or(1)
+            .max(1);
+        let bits = codec_params
+            .bits_per_coded_sample
+            .or(codec_params.bits_per_sample)
+            .unwrap_or(8)
+            .max(8) as usize;
+        let bytes_per_frame = (channels * bits / 8).max(1);
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let estimated_samples = (metadata.len() as usize / bytes_per_frame).saturating_mul(2);
+            let _ = stereo.try_reserve(estimated_samples);
+        }
+    }
     let mut sample_rate = 0u32;
     let mut packet_samples = Vec::<f32>::new();
 
@@ -1930,7 +1952,7 @@ mod tests {
         // When the pad ends, the spectrum goes with it.
         mixer.stop_all();
         assert!(
-            mixer.spectrum.get(&1).is_none(),
+            !mixer.spectrum.contains_key(&1),
             "a stopped pad leaves no stale capture"
         );
     }

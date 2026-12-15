@@ -7,11 +7,14 @@ use ureq::Agent;
 
 /// GitHub repository that publishes the Windows setups.
 const REPO: &str = "xBounceIT/SimpleSoundboard";
-/// Version compiled into this build, kept in step with Cargo.toml and the tag.
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version compiled into this build. `build.rs` derives it at build time —
+/// from the release workflow's tag env var, else the nearest `vX.Y.Z` git
+/// tag, else the Cargo.toml placeholder — so pushing a tag is the only
+/// version "bump" a release needs.
+pub const CURRENT_VERSION: &str = env!("SIMPLE_SOUNDBOARD_APP_VERSION");
 /// The same version as it is shown to people, with the release tag prefix.
-pub const CURRENT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const USER_AGENT: &str = concat!("SimpleSoundboard/", env!("CARGO_PKG_VERSION"));
+pub const CURRENT_TAG: &str = concat!("v", env!("SIMPLE_SOUNDBOARD_APP_VERSION"));
+const USER_AGENT: &str = concat!("SimpleSoundboard/", env!("SIMPLE_SOUNDBOARD_APP_VERSION"));
 /// Largest setup accepted from GitHub, to reject an HTML error page early.
 const MAX_SETUP_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -144,12 +147,6 @@ pub fn fetch_latest() -> Result<Option<Release>, String> {
         published_at: release.published_at,
         setup,
     }))
-}
-
-/// Ask GitHub for the latest release and keep it only when it is worth showing
-/// as an update.
-pub fn check() -> Result<Option<AvailableUpdate>, String> {
-    Ok(fetch_latest()?.and_then(|release| release.update()))
 }
 
 /// Download the setup next to the other temporary files and make sure it is a
@@ -305,6 +302,22 @@ mod tests {
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(!is_newer("not-a-version", "0.1.0"));
         assert_eq!(parse_version("v1.2.3-beta.1"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn compiled_version_is_a_parseable_release_version() {
+        // build.rs derives CURRENT_VERSION from the git tag (or the release
+        // workflow's env override); whatever it resolved to must round-trip
+        // through the same parser the update check uses.
+        assert!(
+            parse_version(CURRENT_VERSION).is_some(),
+            "unexpected version shape: {CURRENT_VERSION}"
+        );
+        assert_eq!(
+            super::CURRENT_TAG,
+            format!("v{CURRENT_VERSION}"),
+            "tag view is the version with its v prefix"
+        );
     }
 
     #[test]

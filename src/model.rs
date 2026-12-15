@@ -3,8 +3,21 @@ use std::{
     sync::Arc,
 };
 
-use gpui_kit::{Keystroke, SharedString};
 use serde::{Deserialize, Serialize};
+
+/// One key press as the UI layer reports it: enough to build and match a
+/// [`KeyShortcut`] without depending on any toolkit's key types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyStroke {
+    /// Logical key name, lower-case: `"1"`, `"f5"`, `"space"`, `"pageup"`.
+    pub key: String,
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// The platform (Windows/Command) key. Shortcuts pressed with it are
+    /// rejected, so reserved OS chords stay with the OS.
+    pub platform: bool,
+}
 
 use crate::audio::DecodedSound;
 
@@ -176,16 +189,16 @@ pub struct KeyShortcut {
 }
 
 impl KeyShortcut {
-    pub fn from_keystroke(keystroke: &Keystroke) -> Option<Self> {
+    pub fn from_keystroke(keystroke: &KeyStroke) -> Option<Self> {
         let key = keystroke.key.trim().to_ascii_lowercase();
-        if key.is_empty() || is_modifier_key(&key) || keystroke.modifiers.platform {
+        if key.is_empty() || is_modifier_key(&key) || keystroke.platform {
             return None;
         }
 
         let shortcut = Self {
-            control: keystroke.modifiers.control,
-            alt: keystroke.modifiers.alt,
-            shift: keystroke.modifiers.shift,
+            control: keystroke.control,
+            alt: keystroke.alt,
+            shift: keystroke.shift,
             key,
         };
         let is_function_key = shortcut.key.len() > 1
@@ -274,14 +287,14 @@ fn display_key(key: &str) -> String {
 pub enum SoundStatus {
     Loading,
     Ready,
-    Failed(SharedString),
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]
 pub struct Sound {
     pub id: SoundId,
     pub path: PathBuf,
-    pub title: SharedString,
+    pub title: String,
     pub volume: f32,
     /// Playback rate for this pad only, snapped to the offered speeds.
     pub playback_speed: f32,
@@ -297,6 +310,18 @@ pub struct Sound {
     /// The five EQ bells applied to this pad while it plays.
     pub eq: EqBands,
     pub shortcut: Option<KeyShortcut>,
+    /// Trimmed-clip duration, kept after the PCM is unloaded so the tile
+    /// still shows the right length without retaining the audio.
+    pub trimmed_duration: f32,
+    /// Full-file duration, kept alongside `trimmed_duration` for the trim
+    /// editor's reload path and the transport subtitle.
+    pub full_duration_secs: f32,
+    /// Peak waveform of the trimmed clip (48 buckets, a few hundred bytes),
+    /// retained when the PCM itself is unloaded under memory pressure.
+    pub display_waveform: Arc<[f32]>,
+    /// App-level tick of the last play/select/trim touch, for LRU eviction
+    /// of unloaded pads. Zero means never touched since load.
+    pub pcm_touch: u64,
 }
 
 impl Sound {
@@ -324,6 +349,10 @@ impl Sound {
             trim_end: 0.0,
             eq: default_eq_bands(),
             shortcut: None,
+            trimmed_duration: 0.0,
+            full_duration_secs: 0.0,
+            display_waveform: Arc::from(Vec::new().into_boxed_slice()),
+            pcm_touch: 0,
         }
     }
 
@@ -337,18 +366,41 @@ impl Sound {
     }
 
     pub fn duration(&self) -> f32 {
-        self.decoded.as_ref().map(|s| s.duration).unwrap_or(0.0)
+        self.decoded
+            .as_ref()
+            .map(|s| s.duration)
+            .unwrap_or(self.trimmed_duration)
     }
 
     pub fn waveform(&self) -> &[f32] {
-        self.decoded
-            .as_ref()
-            .map(|s| s.waveform.as_ref())
-            .unwrap_or(&[])
+        match self.decoded.as_ref() {
+            Some(decoded) => decoded.waveform.as_ref(),
+            None => self.display_waveform.as_ref(),
+        }
     }
 
     pub fn full_duration(&self) -> f32 {
-        self.source.as_ref().map(|s| s.duration).unwrap_or(0.0)
+        self.source
+            .as_ref()
+            .map(|s| s.duration)
+            .unwrap_or(self.full_duration_secs)
+    }
+
+    /// Whether the full PCM is currently retained. A ready pad can be
+    /// unloaded under memory pressure (see `unload_pcm`); it then reloads
+    /// on demand before playback or trimming.
+    pub fn pcm_loaded(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Drop the retained PCM (the bulk of a pad's memory) while keeping the
+    /// metadata the UI renders from. Only meaningful for a ready pad; the
+    /// caller reloads via the decode path when the pad is used again.
+    pub fn unload_pcm(&mut self) {
+        if matches!(self.status, SoundStatus::Ready) {
+            self.source = None;
+            self.decoded = None;
+        }
     }
 
     /// Cut a region out of the original decoded audio and make it the
@@ -365,26 +417,28 @@ impl Sound {
         }
         self.trim_start = start;
         self.trim_end = end;
-        self.decoded = Some(Arc::new(source.trimmed(start, end)));
+        let decoded = Arc::new(source.trimmed(start, end));
+        self.trimmed_duration = decoded.duration;
+        self.display_waveform = decoded.waveform.clone();
+        self.decoded = Some(decoded);
         true
     }
 
-    pub fn format_label(&self) -> SharedString {
+    pub fn format_label(&self) -> String {
         self.path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_uppercase())
             .unwrap_or_else(|| "AUDIO".to_string())
-            .into()
     }
 
-    pub fn location_label(&self) -> SharedString {
+    pub fn location_label(&self) -> String {
         self.path
             .parent()
             .and_then(|parent| parent.file_name())
             .and_then(|name| name.to_str())
             .unwrap_or("Local folder")
-            .into()
+            .to_string()
     }
 
     pub fn set_source(&mut self, source: Arc<DecodedSound>) {
@@ -398,13 +452,20 @@ impl Sound {
         }
         self.trim_start = start.min(duration);
         self.trim_end = end;
-        self.decoded = Some(Arc::new(source.trimmed(self.trim_start, self.trim_end)));
+        let decoded = Arc::new(source.trimmed(self.trim_start, self.trim_end));
+        self.full_duration_secs = duration;
+        self.trimmed_duration = decoded.duration;
+        self.display_waveform = decoded.waveform.clone();
+        self.decoded = Some(decoded);
     }
 
-    pub fn set_failed(&mut self, message: impl Into<SharedString>) {
+    pub fn set_failed(&mut self, message: impl Into<String>) {
         self.status = SoundStatus::Failed(message.into());
         self.source = None;
         self.decoded = None;
+        self.trimmed_duration = 0.0;
+        self.full_duration_secs = 0.0;
+        self.display_waveform = Arc::from(Vec::new().into_boxed_slice());
     }
 }
 
@@ -417,7 +478,7 @@ pub fn sound_id(path: &Path) -> SoundId {
     hash
 }
 
-pub fn title_from_path(path: &Path) -> SharedString {
+pub fn title_from_path(path: &Path) -> String {
     let raw = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -428,9 +489,9 @@ pub fn title_from_path(path: &Path) -> SharedString {
         .collect::<Vec<_>>()
         .join(" ");
     if title.is_empty() {
-        "Untitled sound".into()
+        "Untitled sound".to_string()
     } else {
-        title.into()
+        title
     }
 }
 
@@ -501,26 +562,33 @@ pub fn peak_to_db(value: f32) -> Option<f32> {
 }
 #[cfg(test)]
 mod tests {
+    use super::KeyStroke;
     use super::{
         EQ_BAND_COUNT, EQ_MAX_FREQ, EQ_MAX_GAIN_DB, EQ_MAX_Q, EQ_MIN_FREQ, EQ_MIN_Q, EqBand,
-        KeyShortcut, PLAYBACK_SPEEDS, Sound, default_eq_bands, format_eq_frequency,
-        format_eq_gain, format_percent, format_playback_speed, normalize_eq_bands,
-        normalize_playback_speed,
+        KeyShortcut, PLAYBACK_SPEEDS, Sound, default_eq_bands, format_eq_frequency, format_eq_gain,
+        format_percent, format_playback_speed, normalize_eq_bands, normalize_playback_speed,
     };
-    use gpui_kit::{Keystroke, Modifiers};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
-    fn keystroke(key: &str, control: bool, alt: bool, shift: bool) -> Keystroke {
-        Keystroke {
-            modifiers: Modifiers {
-                control,
-                alt,
-                shift,
-                platform: false,
-                function: false,
-            },
+    use crate::audio::DecodedSound;
+
+    fn fake_decoded(samples: usize, sample_rate: u32, duration: f32) -> DecodedSound {
+        DecodedSound {
+            samples: Arc::from(vec![0.5f32; samples].into_boxed_slice()),
+            sample_rate,
+            duration,
+            waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
+        }
+    }
+
+    fn keystroke(key: &str, control: bool, alt: bool, shift: bool) -> KeyStroke {
+        KeyStroke {
+            control,
+            alt,
+            shift,
+            platform: false,
             key: key.into(),
-            key_char: None,
         }
     }
 
@@ -618,5 +686,35 @@ mod tests {
         assert_eq!(format_eq_frequency(1_000.0), "1.0 kHz");
         assert_eq!(format_eq_frequency(3_500.0), "3.5 kHz");
         assert_eq!(format_eq_frequency(12_000.0), "12 kHz");
+    }
+
+    #[test]
+    fn unloaded_pads_keep_duration_and_waveform_metadata() {
+        let mut sound = Sound::with_id(7, PathBuf::from("clip.wav"), 1.0);
+        sound.set_source(Arc::new(fake_decoded(200, 50, 2.0)));
+        assert!(sound.pcm_loaded());
+        assert_eq!(sound.duration(), 2.0);
+        assert_eq!(sound.waveform().len(), 48);
+
+        sound.unload_pcm();
+        assert!(!sound.pcm_loaded());
+        assert!(sound.is_ready(), "an unloaded pad is still a ready pad");
+        assert_eq!(sound.duration(), 2.0);
+        assert_eq!(sound.full_duration(), 2.0);
+        assert_eq!(sound.waveform().len(), 48);
+        assert!(sound.waveform().iter().all(|peak| *peak == 0.25));
+    }
+
+    #[test]
+    fn trim_updates_the_retained_metadata() {
+        let mut sound = Sound::with_id(8, PathBuf::from("clip.wav"), 1.0);
+        sound.set_source(Arc::new(fake_decoded(200, 50, 2.0)));
+        assert!(sound.apply_trim(0.5, 1.5));
+        assert_eq!(sound.duration(), 1.0);
+
+        sound.unload_pcm();
+        assert_eq!(sound.duration(), 1.0);
+        assert_eq!(sound.full_duration(), 2.0);
+        assert_eq!(sound.waveform().len(), 48);
     }
 }

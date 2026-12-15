@@ -1,0 +1,6 @@
+# Rune (anomalyco/rune dev) requires Rust 1.99.1: it uses standard-library
+# APIs stabilised in that release. Pinning here keeps `cargo build` on the
+# toolchain Rune itself builds with.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

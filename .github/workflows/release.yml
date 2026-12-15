@@ -15,7 +15,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate tag and version
+      # The pushed tag is the only source of truth for the version: it is
+      # handed to build.rs (SIMPLE_SOUNDBOARD_VERSION, baked into the app)
+      # and to Inno Setup (APP_VERSION). No Cargo.toml bump is required —
+      # or wanted — to cut a release.
+      - name: Stamp version from tag
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
@@ -23,18 +27,13 @@ jobs:
             throw "Invalid tag '$tag': use the vX.Y.Z format"
           }
           $version = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-          $manifest = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $manifest) {
-            throw "Version not found in Cargo.toml"
-          }
-          $cargoVersion = $manifest.Matches[0].Groups[1].Value
-          if ($cargoVersion -ne $version) {
-            throw "Cargo.toml declares v$cargoVersion but the tag is v$version"
-          }
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SIMPLE_SOUNDBOARD_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        # Pinned to the toolchain rust-toolchain.toml declares: Rune (the UI
+        # engine) builds with 1.99.1 and uses its stabilised APIs.
+        uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2

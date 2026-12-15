@@ -1,3698 +1,3693 @@
-use std::{cell::Cell, rc::Rc};
+//! The Rune view tree: title bar with hamburger navigation, pad bank, trim
+//! editor, routing console, transport, settings page and overlays. All state lives in
+//! [`SoundboardApp`]; this module only decides where things go and wires
+//! handlers back into it.
 
-use gpui_kit::assets::IconName as AppIcon;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
-    button::ButtonCustomVariant,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::Input,
-    menu::{ContextMenuExt as _, PopupMenuItem},
-    popover::Popover,
-    scroll::ScrollableElement as _,
-    select::Select,
-    slider::Slider,
-    switch::Switch,
-    tooltip::Tooltip,
-    v_flex,
+use rune::{
+    Color, Cursor, Cx, Drag, El, LineCap, Phase, PointerButton, PointerPress, ScrollSpec, Shape,
+    TextStyle, Tx, canvas_with, col, el, icon, row, text,
 };
-use gpui_kit::{
-    Anchor, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent, CursorStyle,
-    ExternalPaths, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Pixels,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder,
-    Render, ScrollDelta, ScrollEvent, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowControlArea, canvas,
-    div, point, prelude::FluentBuilder as _, px, quad, relative, rems, size, transparent_black,
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Card, ControlSize, Dialog, Divider,
+    IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Popover, Progress, ScrollBar,
+    ScrollBarStyle, SegmentedControl, Select, Slider, Spinner, Switch, TextInput, Toast,
+    context_menu,
 };
+use rune_theme_opencode::icons as ic;
 
 use super::{
-    FULL_TRIM_VIEW_TOLERANCE_PCT, MIN_TRIM_VIEW_SPAN_PCT, ROUTING_PANEL_WIDTH_REM,
-    SIDEBAR_WIDTH_REM, SettingsSection, SoundboardApp, TrimDrag, trim_fraction_to_pct,
-    trim_pct_to_fraction,
+    LibraryMetrics, MIN_TRIM_VIEW_SPAN_PCT, PadMenu, PageSize, REM, SoundboardApp, TrimDrag,
+    device_labels, monitor_device_labels, page_size_labels, waveform_bar_filled, waveform_ratio,
+    waveform_seek_ratio,
 };
-use crate::{
-    model::{
-        EqBand, EqBands, Sound, SoundId, SoundStatus, EQ_MAX_FREQ, EQ_MAX_GAIN_DB, EQ_MIN_FREQ,
-        EQ_MIN_GAIN_DB, default_eq_bands, format_duration, format_eq_frequency, format_eq_gain,
-        format_percent, format_playback_speed, format_time_precise, normalize_peak, peak_to_db,
-    },
-    theme::{BODY_FONT, DISPLAY_FONT, MONO_FONT, Palette, palette},
-    update,
+use crate::model::{
+    EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB, EqBand, Sound, SoundId, format_duration, format_eq_frequency,
+    format_eq_gain, format_percent, format_playback_speed, format_time_precise, normalize_peak,
+    peak_to_db,
 };
+use crate::theme::{self, Palette, type_};
 
-impl Render for SoundboardApp {
-    fn render(
-        &mut self,
-        window: &mut Window,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let content = if self.settings_open {
-            self.render_settings(cx)
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .items_stretch()
-                .child(self.render_library(window, cx))
-                .child(self.render_routing(cx))
-                .into_any_element()
-        };
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_stretch()
-            .child(self.render_sidebar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .items_stretch()
-                    .child(content),
-            );
-        let toast = if self.settings_open {
-            div().into_any_element()
-        } else {
-            self.render_update_toast(cx)
-        };
+const TITLE_H: f32 = 64.0;
+const TRANSPORT_H: f32 = 96.0;
+const ROUTING_W: f32 = 20.0 * REM;
+/// Width of one side page rail beside the pad grid. The 38pt round page
+/// button sits flush against the rail's inner edge (toward the grid), so it
+/// reads as part of the pad pane instead of clinging to the window edge.
+/// [`PAGE_RAIL_WIDTH_REM`] in `app.rs` mirrors this for the Auto page-size
+/// geometry; keep the two in sync.
+const PAGE_RAIL_W: f32 = 48.0;
+/// Corner radius shared by the floating panes (pads, routing, settings).
+const PANE_RADIUS: f32 = 16.0;
+const TILE_GAP: f32 = 12.0;
+const EQ_GRAPH_HEIGHT: f32 = 132.0;
 
-        div()
-            .id("soundboard")
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(p.paper)
-            .text_color(p.ink)
-            .font_family(BODY_FONT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_play_pause_action))
-            .on_action(cx.listener(Self::on_stop_action))
-            .on_action(cx.listener(Self::on_next_action))
-            .on_action(cx.listener(Self::on_previous_action))
-            .on_action(cx.listener(Self::on_add_action))
-            .on_action(cx.listener(Self::on_loop_action))
-            .on_action(cx.listener(Self::on_focus_search))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.on_shortcut_key(event, window, cx);
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.add_paths(paths.0.to_vec(), window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.close_volume_edit_outside(event.position, window, cx);
-                }),
-            )
-            .child(self.render_title_bar(window, cx))
-            .child(body)
-            .child(self.render_transport(cx))
-            .child(toast)
-            .child(self.render_shortcut_capture(cx))
-    }
+fn p() -> &'static Palette {
+    theme::palette()
 }
 
-impl SoundboardApp {
-    fn render_sidebar(&mut self, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let board_active = !self.settings_open;
-        let settings_active = self.settings_open;
-        let update_available = self.available_update.is_some();
-
-        let board = sidebar_nav_button(
-            cx,
-            "nav-board",
-            AppIcon::LayoutGrid,
-            "BOARD",
-            board_active,
-            false,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)));
-
-        let settings = sidebar_nav_button(
-            cx,
-            "open-settings",
-            AppIcon::Settings,
-            "SETTINGS",
-            settings_active,
-            update_available,
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)));
-
-        v_flex()
-            .id("sidebar")
-            .w(rems(SIDEBAR_WIDTH_REM))
-            .h_full()
-            .flex_shrink_0()
-            .items_center()
-            .py_3()
-            .gap_2()
-            .bg(p.console)
-            .border_r_1()
-            .border_color(p.console_line)
-            .child(board)
-            .child(div().flex_1())
-            .child(settings)
-    }
-
-    fn render_shortcut_capture(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let p = palette();
-        let Some(id) = self.shortcut_target else {
-            return div().into_any_element();
-        };
-        let Some(sound) = self.sounds.iter().find(|sound| sound.id == id) else {
-            return div().into_any_element();
-        };
-
-        div()
-            .absolute()
-            .top(px(76.0))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                h_flex()
-                    .w(px(520.0))
-                    .items_start()
-                    .gap_3()
-                    .p_3()
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(p.amber.opacity(0.7))
-                    .bg(p.paper_mid)
-                    .shadow_lg()
-                    .child(Icon::new(AppIcon::Keyboard).size_5().text_color(p.amber))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.amber)
-                                    .child("KEYBOARD SHORTCUT"),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.cream)
-                                    .child(format!("Press the shortcut for “{}”", sound.title)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(relative(1.4))
-                                    .text_color(p.ink_muted)
-                                    .child("Ctrl or Alt + key, or F1–F12 · Esc to cancel"),
-                            )
-                            .when_some(self.shortcut_error.as_ref(), |this, error| {
-                                this.child(
-                                    div()
-                                        .rounded(cx.theme().radius)
-                                        .bg(p.signal_soft)
-                                        .px_2()
-                                        .py_1()
-                                        .text_xs()
-                                        .text_color(p.cream)
-                                        .child(error.clone()),
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("cancel-shortcut")
-                            .label("Cancel")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_shortcut_capture(cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_update_toast(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let p = palette();
-        let Some(available) = self.available_update.as_ref() else {
-            return div().into_any_element();
-        };
-        if self.update_dismissed {
-            return div().into_any_element();
-        }
-
-        let downloading = self.update_downloading;
-        let close = Button::new("dismiss-update")
-            .icon(Icon::new(AppIcon::X))
-            .small()
-            .ghost()
-            .accessibility_label("Dismiss update notification")
-            .disabled(downloading)
-            .on_click(cx.listener(|this, _, _, cx| this.dismiss_update(cx)));
-
-        let update_button = Button::new("update-now")
-            .label(if downloading {
-                "Downloading…"
-            } else {
-                "Update now"
-            })
-            .primary()
-            .small()
-            .disabled(downloading)
-            .on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx)));
-
-        let notes_button = Button::new("update-notes")
-            .label("See changes")
-            .ghost()
-            .small()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.show_release_notes(window, cx);
-            }));
-
-        div()
-            .absolute()
-            .right(px(24.0))
-            .bottom(px(112.0))
-            .w(px(404.0))
-            .v_flex()
-            .gap_3()
-            .p_4()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(p.blue.opacity(0.55))
-            .bg(p.paper_mid)
-            .shadow_lg()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_start()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.blue)
-                                    .child("UPDATE AVAILABLE"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(relative(1.15))
-                                    .text_color(p.cream)
-                                    .child(format!(
-                                        "SimpleSoundboard v{} is now available",
-                                        available.version
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .line_height(relative(1.4))
-                                    .text_color(p.ink_muted)
-                                    .child(if downloading {
-                                        "Downloading the setup… The app will close and reopen automatically.".to_string()
-                                    } else {
-                                        format!(
-                                            "You are on v{}. Download and install the update automatically.",
-                                            update::CURRENT_VERSION
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(close),
-            )
-            .when_some(self.update_error.as_ref(), |this, error| {
-                this.child(
-                    div()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(p.signal.opacity(0.4))
-                        .bg(p.signal_soft)
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .line_height(relative(1.4))
-                        .text_color(p.cream)
-                        .child(error.clone()),
-                )
-            })
-            .child(
-                h_flex()
-                    .justify_end()
-                    .items_center()
-                    .gap_2()
-                    .child(notes_button)
-                    .child(update_button),
-            )
-            .into_any_element()
-    }
+fn ic_el(glyph: &'static rune::Icon, size: f32, color: Color) -> El {
+    icon(glyph, size).color(color)
 }
 
-impl SoundboardApp {
-    fn render_title_bar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let expanded = window.is_maximized() || window.is_fullscreen();
+fn field_label(label: &str) -> El {
+    text(label.to_string())
+        .key("label")
+        .font(type_::MONO_SMALL)
+        .color(p().ink_muted)
+}
 
-        let drag_zone = h_flex()
-            .id("title-drag-zone")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .gap_4()
-            .pl_5()
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .size_10()
-                            .rounded(cx.theme().radius_lg)
-                            .bg(p.signal)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(AppIcon::AudioLines).size_5().text_color(p.cream)),
-                    )
-                    .child(
-                        h_flex()
-                            .items_baseline()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.cream)
-                                    .child("SimpleSoundboard"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    // Cascadia's descent is deeper than Bahnschrift's,
-                                    // so baseline alignment leaves the label ~2px below
-                                    // the title: lift it back onto the same line.
-                                    .relative()
-                                    .top(px(-2.0))
-                                    .text_color(p.cream_muted)
-                                    .child(update::CURRENT_TAG),
-                            ),
-                    )
-                    .when(cfg!(debug_assertions), |this| {
-                        this.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(p.amber.opacity(0.45))
-                                .font_family(MONO_FONT)
-                                .text_xs()
-                                .text_color(p.amber)
-                                .child("DEV"),
-                        )
-                    }),
-            );
+fn section_label(label: &str, color: Color) -> El {
+    text(label.to_string())
+        .key("label")
+        .font(TextStyle::new(11.0, 500.0).mono())
+        .color(color)
+}
 
-        let minimize = window_control_button(
-            cx,
-            "window-minimize",
-            AppIcon::Minus,
-            p.console_hi,
-            p.console_line,
-            "Minimize",
-            WindowControlAction::Minimize,
-        );
+/// Small ghost icon button used across the console chrome.
+fn ghost_icon_button(
+    k: &Kit,
+    icon: &'static rune::Icon,
+    label: &str,
+    enabled: bool,
+    on_press: impl Fn(&mut SoundboardApp, &mut Tx) + 'static,
+) -> El {
+    IconButton::new(icon)
+        .label(label.to_string())
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(!enabled)
+        .on_press(on_press)
+        .build(k)
+}
 
-        let maximize = window_control_button(
-            cx,
-            "window-maximize",
-            if expanded {
-                AppIcon::Minimize
-            } else {
-                AppIcon::Maximize
-            },
-            p.console_hi,
-            p.console_line,
-            if expanded { "Restore" } else { "Maximize" },
-            WindowControlAction::Maximize,
-        );
+fn small_button(
+    k: &Kit,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    on_press: impl Fn(&mut SoundboardApp, &mut Tx) + 'static,
+) -> El {
+    Button::new(label.to_string())
+        .variant(if primary {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .disabled(!enabled)
+        .on_press(on_press)
+        .build(k)
+}
 
-        let close = window_control_button(
-            cx,
-            "window-close",
-            AppIcon::X,
-            p.signal,
-            p.signal,
-            "Close",
-            WindowControlAction::Close,
-        );
+pub fn view(s: &SoundboardApp, cx: &mut Cx<SoundboardApp>) -> El {
+    let size = cx.window_size();
+    s.viewport.set(size);
+    // Rune draws the platform caption buttons (minimize/maximize/close) over
+    // the titlebar's trailing edge, as the OpenCode app does; the glyphs take
+    // the cream ink of the rest of the chrome.
+    cx.set_titlebar(rune::Titlebar::new(TITLE_H));
+    cx.caption_color(p().cream);
 
-        let controls = h_flex()
-            .h_full()
-            .flex_shrink_0()
-            .child(minimize)
-            .child(maximize)
-            .child(close);
+    let k = theme::kit();
+    let mut layer: Vec<El> = Vec::new();
 
-        h_flex()
-            .h_16()
+    // The panes float on the titlebar-dark canvas: each main pane is a
+    // detached, shadowed card inset by its own margins, like the player.
+    let content: El = if s.settings_open {
+        col()
+            .key("settings-pane")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(0.0)
             .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .bg(p.console)
-            .border_b_1()
-            .border_color(p.console_line)
-            .child(drag_zone)
-            .child(controls)
-    }
-
-    fn render_library(
-        &mut self,
-        window: &Window,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let trim_open = self.trim_target.is_some();
-
-        let body = if self.sounds.is_empty() {
-            self.render_empty_state(cx).into_any_element()
-        } else {
-            let metrics = super::LibraryMetrics::for_window(window);
-            let per_page = self.per_page(window).max(1);
-            let filtered = self.filtered_sound_indices();
-            let total_pages = filtered.len().div_ceil(per_page).max(1);
-            let page = self.page.min(total_pages - 1);
-            self.page = page;
-            let start = page * per_page;
-            let end = (start + per_page).min(filtered.len());
-            let page_indices = filtered[start..end].to_vec();
-            let list = if filtered.is_empty() {
-                self.render_no_results(cx).into_any_element()
-            } else {
-                let tile = metrics.tile_size_for_page(page_indices.len(), per_page);
-                self.render_grid(&page_indices, tile.width, tile.height, cx)
-                    .into_any_element()
-            };
-            let count = filtered.len();
-
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(self.render_library_toolbar(count, cx))
-                .child(list)
-                .when(count > 0, |this| {
-                    this.child(self.render_pagination(count, per_page, cx))
-                })
-                .into_any_element()
-        };
-        let editor = if trim_open {
-            Some(self.render_inline_editor(cx))
-        } else {
-            None
-        };
-
-        let mut root = div()
-            .flex_1()
-            .min_w_0()
             .h_full()
-            .flex()
-            .flex_col()
-            .bg(p.paper);
-        if let Some(editor) = editor {
-            root = root.child(editor);
+            .px(16.0)
+            .pt(8.0)
+            .pb(8.0)
+            .child(render_settings(s, &k, &mut layer))
+    } else {
+        let library = render_library(s, &k, &mut layer);
+        if s.sounds.is_empty() {
+            col()
+                .key("library-pane")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .h_full()
+                .px(16.0)
+                .pt(8.0)
+                .pb(8.0)
+                .child(library)
+        } else {
+            row()
+                .key("body")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .child(
+                    col()
+                        .key("library-pane")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h_full()
+                        .pl(16.0)
+                        .pr(8.0)
+                        .pt(8.0)
+                        .pb(8.0)
+                        .child(library),
+                )
+                .child(render_routing(s, &k, &mut layer))
         }
-        root.child(body)
-    }
+    };
 
-    fn render_library_toolbar(
-        &mut self,
-        count: usize,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let count_label = match count {
-            0 => "No sounds".to_string(),
-            1 => "1 sound".to_string(),
-            count => format!("{count} sounds"),
-        };
-
-        h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_3()
-            .px_5()
-            .pt_5()
-            .pb_2()
-            .child(
-                div().w(px(320.0)).child(
-                    Input::new(&self.search_input)
-                        .prefix(Icon::new(AppIcon::Search).size_4().text_color(p.ink_muted))
-                        .cleanable(true),
-                ),
-            )
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_xs()
-                    .text_color(p.ink_muted)
-                    .child(count_label),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("add-sounds-toolbar")
-                    .label("Add sounds")
-                    .icon(Icon::new(AppIcon::Plus))
-                    .primary()
-                    .small()
-                    .tooltip("Add sounds · Ctrl+O")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_file_dialog(window, cx);
-                    })),
-            )
-    }
-
-    fn render_no_results(&mut self, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let query = self.search_query.trim().to_string();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_8()
-            .child(
-                v_flex()
-                    .max_w_96()
-                    .items_center()
-                    .gap_3()
-                    .child(Icon::new(AppIcon::Search).size_8().text_color(p.ink_muted))
-                    .child(
-                        div()
-                            .font_family(DISPLAY_FONT)
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.cream)
-                            .child("No sounds found"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .line_height(relative(1.5))
-                            .text_color(p.ink_muted)
-                            .child(format!("No titles match “{query}”.")),
-                    )
-                    .child(
-                        Button::new("clear-search")
-                            .label("Clear search")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clear_search(window, cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn render_pagination(
-        &mut self,
-        count: usize,
-        per_page: usize,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let total_pages = count.div_ceil(per_page.max(1)).max(1);
-        let page = self.page.min(total_pages - 1);
-        let first = page * per_page + 1;
-        let last = ((page + 1) * per_page).min(count);
-
-        let previous = Button::new("page-previous")
-            .icon(Icon::new(AppIcon::ChevronLeft))
-            .small()
-            .ghost()
-            .accessibility_label("Previous page")
-            .tooltip("Previous page")
-            .disabled(page == 0)
-            .on_click(cx.listener(|this, _, _, cx| this.previous_page(cx)));
-
-        let next = Button::new("page-next")
-            .icon(Icon::new(AppIcon::ChevronRight))
-            .small()
-            .ghost()
-            .accessibility_label("Next page")
-            .tooltip("Next page")
-            .disabled(page + 1 >= total_pages)
-            .on_click(cx.listener(move |this, _, _, cx| this.next_page(per_page, cx)));
-
-        let page_size_select = Select::new(&self.page_size_select)
-            .small()
-            .accessibility_label("Sounds per page");
-
-        // `auto_page_size` in app.rs assumes this footer is exactly 3rem tall:
-        // `py_3` around small controls. Keep the two in sync.
-        h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(p.line)
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_xs()
-                    .text_color(p.ink_muted)
-                    .child(format!("SHOWING {first}–{last} OF {count}")),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_3()
-                    .child(previous)
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(p.ink_muted)
-                            .child(format!("PAGE {} OF {}", page + 1, total_pages)),
-                    )
-                    .child(next),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(field_label("PER PAGE", p.ink_muted))
-                    .child(div().w(px(104.0)).child(page_size_select)),
-            )
-    }
-
-    fn render_inline_editor(&mut self, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let Some(id) = self.trim_target else {
-            return div().into_any_element();
-        };
-        let Some(sound) = self.sounds.iter().find(|sound| sound.id == id) else {
-            return div().into_any_element();
-        };
-        let duration = sound.full_duration();
-        let start_seconds = duration * self.trim_start_pct / 100.0;
-        let end_seconds = duration * self.trim_end_pct / 100.0;
-        let selected_duration = (end_seconds - start_seconds).max(0.0);
-        let waveform = sound
-            .source
-            .as_ref()
-            .map(|source| source.samples.as_ref())
-            .unwrap_or(&[]);
-        let view_start_pct = self.trim_view_start_pct;
-        let view_end_pct = self.trim_view_end_pct;
-        let view_span_pct = self.trim_view_span_pct();
-        let view_start_seconds = duration * view_start_pct / 100.0;
-        let view_end_seconds = duration * view_end_pct / 100.0;
-        let view_zoomed = view_span_pct < 100.0 - FULL_TRIM_VIEW_TOLERANCE_PCT;
-        let peaks = peak_bars(waveform, 260, view_start_pct / 100.0, view_end_pct / 100.0);
-        let title = sound.title.clone();
-        let start_fraction =
-            trim_pct_to_fraction(self.trim_start_pct, view_start_pct, view_end_pct);
-        let end_fraction = trim_pct_to_fraction(self.trim_end_pct, view_start_pct, view_end_pct);
-        let start_visible =
-            self.trim_start_pct >= view_start_pct && self.trim_start_pct <= view_end_pct;
-        let end_visible = self.trim_end_pct >= view_start_pct && self.trim_end_pct <= view_end_pct;
-        let dragging = self.trim_drag.is_some();
-        let panning = self.trim_pan.is_some();
-        let preview_active = self.trim_preview_active;
-        let cursor_fraction =
-            trim_pct_to_fraction(self.trim_cursor_pct, view_start_pct, view_end_pct);
-        let cursor_visible =
-            self.trim_cursor_pct >= view_start_pct && self.trim_cursor_pct <= view_end_pct;
-        let cursor_seconds = duration * self.trim_cursor_pct / 100.0;
-        let cursor_lock = self.trim_cursor_lock;
-        let cursor_differs = (self.trim_cursor_pct - self.trim_start_pct).abs() > 0.05;
-        let cursor_dragging = matches!(self.trim_drag, Some(TrimDrag::Cursor));
-        let show_cursor = cursor_differs || preview_active || cursor_dragging;
-        let can_zoom_out = view_span_pct < 100.0 - 0.001;
-        let can_zoom_in = view_span_pct > MIN_TRIM_VIEW_SPAN_PCT + 0.001;
-        let can_fit_selection =
-            (self.trim_end_pct - self.trim_start_pct) < 100.0 - MIN_TRIM_VIEW_SPAN_PCT;
-        let app = cx.entity().downgrade();
-        let bounds_store: Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>> = Rc::new(Cell::new(None));
-
-        let track = div()
-            .id("trim-overlay")
-            .relative()
-            .h_16()
-            .w_full()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(p.line_strong)
-            .bg(p.console)
-            .overflow_hidden()
-            .cursor(if panning {
-                CursorStyle::ClosedHand
-            } else {
-                CursorStyle::ResizeLeftRight
-            })
-            .on_mouse_down(MouseButton::Left, {
-                let bounds_store = bounds_store.clone();
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    let Some(bounds) = bounds_store.get() else {
-                        return;
-                    };
-                    let width = f32::from(bounds.size.width).max(1.0);
-                    let inset = 6.0f32;
-                    let usable = (width - inset * 2.0).max(1.0);
-                    let x = (f32::from(event.position.x) - f32::from(bounds.origin.x) - inset)
-                        .clamp(0.0, usable);
-                    let view_start = this.trim_view_start_pct;
-                    let view_end = this.trim_view_end_pct;
-                    let pointer_pct = trim_fraction_to_pct(x / usable, view_start, view_end);
-                    let start_x =
-                        usable * trim_pct_to_fraction(this.trim_start_pct, view_start, view_end);
-                    let end_x =
-                        usable * trim_pct_to_fraction(this.trim_end_pct, view_start, view_end);
-                    let tolerance = 14.0;
-                    let snap_pct = 12.0 / usable * this.trim_view_span_pct();
-                    // The cursor's knob sits in a dedicated top strip: a click in
-                    // it always grabs the cursor, even where a handle lies below.
-                    let knob_zone =
-                        f32::from(event.position.y) - f32::from(bounds.origin.y) <= 18.0;
-                    let cursor_x =
-                        usable * trim_pct_to_fraction(this.trim_cursor_pct, view_start, view_end);
-                    let cursor_visible =
-                        this.trim_cursor_pct >= view_start && this.trim_cursor_pct <= view_end;
-                    let cursor_dist = (x - cursor_x).abs();
-                    let start_dist =
-                        if this.trim_start_pct >= view_start && this.trim_start_pct <= view_end {
-                            (x - start_x).abs()
-                        } else {
-                            f32::INFINITY
-                        };
-                    let end_dist =
-                        if this.trim_end_pct >= view_start && this.trim_end_pct <= view_end {
-                            (x - end_x).abs()
-                        } else {
-                            f32::INFINITY
-                        };
-                    let handle_dist = start_dist.min(end_dist);
-                    let kind = if cursor_visible
-                        && cursor_dist <= tolerance
-                        && (cursor_dist < handle_dist || knob_zone)
-                    {
-                        TrimDrag::Cursor
-                    } else if start_dist <= tolerance {
-                        TrimDrag::Start
-                    } else if end_dist <= tolerance {
-                        TrimDrag::End
-                    } else if pointer_pct > this.trim_start_pct && pointer_pct < this.trim_end_pct {
-                        TrimDrag::Window {
-                            grab: pointer_pct - this.trim_start_pct,
-                            click_pct: Some(pointer_pct),
-                            click_slop_pct: 3.0 / usable * this.trim_view_span_pct(),
-                        }
-                    } else if start_dist.is_finite() && start_dist <= end_dist {
-                        TrimDrag::Start
-                    } else if end_dist.is_finite() {
-                        TrimDrag::End
-                    } else {
-                        // Away from every handle: the click places the cursor,
-                        // even when both handles sit outside the visible slice.
-                        TrimDrag::Cursor
-                    };
-                    this.begin_trim_drag(kind, pointer_pct, snap_pct, window, cx);
-                })
-            })
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.end_trim_drag(cx);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|this, _, _, cx| {
-                    this.end_trim_pan(cx);
-                }),
-            )
-            .on_mouse_down(MouseButton::Middle, {
-                let bounds_store = bounds_store.clone();
-                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                    let Some(bounds) = bounds_store.get() else {
-                        return;
-                    };
-                    if this.trim_drag.is_some() {
-                        return;
-                    }
-                    let inset = 6.0f32;
-                    let x = f32::from(event.position.x) - f32::from(bounds.origin.x) - inset;
-                    this.begin_trim_pan(x, cx);
-                })
-            })
-            .on_scroll({
-                let bounds_store = bounds_store.clone();
-                cx.listener(move |this, event: &ScrollEvent, _window, cx| {
-                    let Some(bounds) = bounds_store.get() else {
-                        return;
-                    };
-                    let width = f32::from(bounds.size.width).max(1.0);
-                    let inset = 6.0f32;
-                    let usable = (width - inset * 2.0).max(1.0);
-                    let x = (f32::from(event.position.x) - f32::from(bounds.origin.x) - inset)
-                        .clamp(0.0, usable);
-                    let pointer_pct = trim_fraction_to_pct(
-                        x / usable,
-                        this.trim_view_start_pct,
-                        this.trim_view_end_pct,
-                    );
-                    let delta = match event.delta {
-                        ScrollDelta::Pixels(delta) => f32::from(delta.x) + f32::from(delta.y),
-                        ScrollDelta::Lines(delta) => delta.x + delta.y,
-                    };
-                    if delta.abs() < f32::EPSILON {
-                        return;
-                    }
-                    if event.modifiers.control {
-                        let factor = if delta > 0.0 { 0.75 } else { 1.0 / 0.75 };
-                        this.zoom_trim_view(pointer_pct, factor, cx);
-                    } else {
-                        let span = this.trim_view_span_pct();
-                        this.pan_trim_view(-delta * span * 0.08, cx);
-                    }
-                })
-            })
-            .child(
-                canvas(|bounds, _, _| bounds, {
-                    let bounds_store = bounds_store.clone();
-                    let app = app.clone();
-                    let peaks = peaks.clone();
-                    move |bounds, _, window, _cx| {
-                        bounds_store.set(Some(bounds));
-                        let width = f32::from(bounds.size.width);
-                        let height = f32::from(bounds.size.height);
-                        let origin_x = f32::from(bounds.origin.x);
-                        let origin_y = f32::from(bounds.origin.y);
-                        if width <= 0.0 || height <= 0.0 || peaks.is_empty() {
-                            return;
-                        }
-                        let inset = 6.0f32;
-                        let usable = (width - inset * 2.0).max(1.0);
-                        let center = origin_y + height * 0.5;
-                        let start_x = origin_x + inset + usable * start_fraction;
-                        let end_x = origin_x + inset + usable * end_fraction;
-
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(px(start_x), px(origin_y)),
-                                size: size(px((end_x - start_x).max(1.0)), px(height)),
-                            },
-                            px(0.0),
-                            p.blue.opacity(0.10),
-                            px(0.0),
-                            transparent_black(),
-                            Default::default(),
-                        ));
-
-                        let mut outside = PathBuilder::stroke(px(1.7));
-                        let mut inside = PathBuilder::stroke(px(1.7));
-                        for (index, peak) in peaks.iter().enumerate() {
-                            let position = (index as f32 + 0.5) / peaks.len().max(1) as f32;
-                            let x = origin_x + inset + usable * position;
-                            let amplitude = (peak.clamp(0.0, 1.0).sqrt() * height * 0.38).max(1.0);
-                            let path = if position >= start_fraction && position <= end_fraction {
-                                &mut inside
-                            } else {
-                                &mut outside
-                            };
-                            path.move_to(point(px(x), px(center - amplitude)));
-                            path.line_to(point(px(x), px(center + amplitude)));
-                        }
-                        if let Ok(path) = outside.build() {
-                            window.paint_path(path, p.ink_muted.opacity(0.45));
-                        }
-                        if let Ok(path) = inside.build() {
-                            window.paint_path(path, p.blue);
-                        }
-
-                        for (boundary, visible) in
-                            [(start_fraction, start_visible), (end_fraction, end_visible)]
-                        {
-                            if !visible {
-                                continue;
-                            }
-                            let x = origin_x + inset + usable * boundary;
-                            window.paint_quad(quad(
-                                Bounds {
-                                    origin: point(px(x - 0.75), px(origin_y)),
-                                    size: size(px(1.5), px(height)),
-                                },
-                                px(0.0),
-                                p.blue.opacity(0.5),
-                                px(0.0),
-                                transparent_black(),
-                                Default::default(),
-                            ));
-                            let cap = Bounds {
-                                origin: point(px(x - 5.0), px(center - 12.0)),
-                                size: size(px(10.0), px(24.0)),
-                            };
-                            window.paint_quad(quad(
-                                cap,
-                                px(4.0),
-                                p.cream,
-                                px(1.5),
-                                p.blue,
-                                Default::default(),
-                            ));
-                            for offset in [-4.0f32, 0.0, 4.0] {
-                                window.paint_quad(quad(
-                                    Bounds {
-                                        origin: point(px(x - 0.75), px(center + offset - 1.5)),
-                                        size: size(px(1.5), px(3.0)),
-                                    },
-                                    px(0.75),
-                                    p.blue,
-                                    px(0.0),
-                                    transparent_black(),
-                                    Default::default(),
-                                ));
-                            }
-                        }
-
-                        // Amber scrub cursor, painted last so it stays on top.
-                        if cursor_visible {
-                            let cursor_x = origin_x + inset + usable * cursor_fraction;
-                            window.paint_quad(quad(
-                                Bounds {
-                                    origin: point(px(cursor_x - 1.0), px(origin_y + 2.0)),
-                                    size: size(px(2.0), px((height - 4.0).max(1.0))),
-                                },
-                                px(0.0),
-                                p.amber,
-                                px(0.0),
-                                transparent_black(),
-                                Default::default(),
-                            ));
-                            window.paint_quad(quad(
-                                Bounds {
-                                    origin: point(px(cursor_x - 5.0), px(origin_y + 2.0)),
-                                    size: size(px(10.0), px(10.0)),
-                                },
-                                px(5.0),
-                                p.amber,
-                                px(1.5),
-                                p.console,
-                                Default::default(),
-                            ));
-                        }
-
-                        if dragging {
-                            let app_move = app.clone();
-                            let app_up = app.clone();
-                            let track_bounds = bounds;
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                                if phase.bubble() && event.dragging() {
-                                    let width = f32::from(track_bounds.size.width).max(1.0);
-                                    let inset = 6.0f32;
-                                    let usable = (width - inset * 2.0).max(1.0);
-                                    let x = (f32::from(event.position.x)
-                                        - f32::from(track_bounds.origin.x)
-                                        - inset)
-                                        .clamp(0.0, usable);
-                                    let pointer_pct = trim_fraction_to_pct(
-                                        x / usable,
-                                        view_start_pct,
-                                        view_end_pct,
-                                    );
-                                    let snap_pct = 12.0 / usable
-                                        * (view_end_pct - view_start_pct)
-                                            .max(MIN_TRIM_VIEW_SPAN_PCT);
-                                    let _ = app_move.update(cx, |this, cx| {
-                                        this.update_trim_drag(pointer_pct, snap_pct, cx);
-                                    });
-                                }
-                            });
-                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                                if phase.bubble() && event.button == MouseButton::Left {
-                                    let _ = app_up.update(cx, |this, cx| {
-                                        this.end_trim_drag(cx);
-                                    });
-                                }
-                            });
-                        }
-                        if panning {
-                            let app_move = app.clone();
-                            let app_up = app.clone();
-                            let track_bounds = bounds;
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                                if phase.bubble()
-                                    && event.pressed_button == Some(MouseButton::Middle)
-                                {
-                                    let width = f32::from(track_bounds.size.width).max(1.0);
-                                    let inset = 6.0f32;
-                                    let usable = (width - inset * 2.0).max(1.0);
-                                    let x = f32::from(event.position.x)
-                                        - f32::from(track_bounds.origin.x)
-                                        - inset;
-                                    let _ = app_move.update(cx, |this, cx| {
-                                        this.update_trim_pan(x, usable, cx);
-                                    });
-                                }
-                            });
-                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                                if phase.bubble() && event.button == MouseButton::Middle {
-                                    let _ = app_up.update(cx, |this, cx| {
-                                        this.end_trim_pan(cx);
-                                    });
-                                }
-                            });
-                        }
-                    }
-                })
-                .absolute()
-                .inset_0(),
-            );
-
-        // Keep the margins on an outer stretch container so the panel always
-        // fits the parent width instead of adding side margins to it.
-        div()
-            .w_full()
-            .px_6()
-            .mt_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .p_3()
-                    .gap_3()
-                    .items_center()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(p.blue.opacity(0.45))
-            .bg(p.paper_hi)
-            .child(Icon::new(AppIcon::Scissors).size_4().text_color(p.blue))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .v_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_0()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(p.ink_muted)
-                                            .child("TRIM"),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(DISPLAY_FONT)
-                                            .text_lg()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.ink)
-                                            .child(format!("Trim “{title}”")),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(
-                                        Button::new("audition-trim")
-                                            .label(if preview_active { "Stop" } else { "Audition" })
-                                            .icon(Icon::new(if preview_active {
-                                                AppIcon::Square
-                                            } else {
-                                                AppIcon::Play
-                                            }))
-                                            .small()
-                                            .ghost()
-                                            .tooltip(if preview_active {
-                                                "Stop the audition"
-                                            } else {
-                                                "Play from the cursor to the end of the selection"
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_trim_preview(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .min_w_0()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(p.ink_muted)
-                                            .child(format!(
-                                                "{} → {} · {}",
-                                                format_time_precise(start_seconds),
-                                                format_time_precise(end_seconds),
-                                                format_time_precise(selected_duration)
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(track)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.ink_muted)
-                                    .child("CLICK TO PLACE THE CURSOR · DRAG HANDLES OR SELECTION · MIDDLE-DRAG TO PAN · CTRL+SCROLL TO ZOOM"),
-                            )
-                            .when(view_zoomed, |this| {
-                                this.child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(p.ink_muted)
-                                        .child(format!(
-                                            "VIEW {} – {}",
-                                            format_time_precise(view_start_seconds),
-                                            format_time_precise(view_end_seconds)
-                                        )),
-                                )
-                            })
-                            .when(show_cursor, |this| {
-                                this.child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(p.amber)
-                                        .child(format!("CURSOR {}", format_time_precise(cursor_seconds))),
-                                )
-                            })
-                            .child(
-                                Button::new("trim-zoom-out")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(AppIcon::ZoomOut).size_3p5())
-                                    .tooltip("Zoom out")
-                                    .accessibility_label("Zoom the trim waveform out")
-                                    .disabled(!can_zoom_out)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let center = (this.trim_view_start_pct
-                                            + this.trim_view_end_pct)
-                                            * 0.5;
-                                        this.zoom_trim_view(center, 1.5, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("trim-zoom-in")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(AppIcon::ZoomIn).size_3p5())
-                                    .tooltip("Zoom in")
-                                    .accessibility_label("Zoom the trim waveform in")
-                                    .disabled(!can_zoom_in)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let center = (this.trim_view_start_pct
-                                            + this.trim_view_end_pct)
-                                            * 0.5;
-                                        this.zoom_trim_view(center, 0.65, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("trim-fit-clip")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(AppIcon::Scan).size_3p5())
-                                    .tooltip("Fit the whole clip")
-                                    .accessibility_label("Show the whole clip")
-                                    .disabled(!can_zoom_out)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.fit_trim_view_to_clip(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("trim-fit-selection")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(AppIcon::ScanSearch).size_3p5())
-                                    .tooltip("Zoom onto the valid portion")
-                                    .accessibility_label("Zoom onto the valid portion")
-                                    .disabled(!can_fit_selection)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.fit_trim_view_to_selection(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("trim-cursor-lock")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(AppIcon::Magnet).size_3p5().text_color(
-                                        if cursor_lock { p.amber } else { p.ink_muted },
-                                    ))
-                                    .tooltip(if cursor_lock {
-                                        "Cursor snap is locked — the trim handles snap onto the cursor"
-                                    } else {
-                                        "Cursor snap is unlocked — the trim handles drag freely"
-                                    })
-                                    .accessibility_label(if cursor_lock {
-                                        "Unlock cursor snap"
-                                    } else {
-                                        "Lock cursor snap"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_trim_cursor_lock(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("cancel-trim")
-                            .label("Cancel")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_trim(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("apply-trim")
-                            .label("Apply")
-                            .small()
-                            .primary()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_trim(window, cx);
-                            })),
-                    ),
-            ),
+    // The window canvas is the titlebar's dark console tone; every pane and
+    // the player float on top of it as lighter, shadowed cards.
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(p().console)
+        .on_drop_files(|s: &mut SoundboardApp, files, _| {
+            s.add_paths(files.to_vec());
+        })
+        .child(render_title_bar(s, &k, &mut layer))
+        .child(
+            row()
+                .key("middle")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(content),
         )
-        .into_any_element()
+        .child(render_transport(s, &k));
+
+    if !s.settings_open
+        && let Some(el) = render_update_toast(s, &k)
+    {
+        root = root.child(el);
     }
-
-    fn render_empty_state(&mut self, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let add = Button::new("add-first-sound")
-            .label("Add your first sound…")
-            .icon(Icon::new(AppIcon::Plus))
-            .primary()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_file_dialog(window, cx);
-            }));
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_8()
-            .child(
-                h_flex()
-                    .w(relative(0.8))
-                    .min_w_0()
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(p.line)
-                    .bg(p.paper_hi)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .p_6()
-                            .v_flex()
-                            .items_start()
-                            .gap_4()
-                            .child(section_label("EMPTY BANK", p.signal))
-                            .child(
-                                div()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_3xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(relative(1.05))
-                                    .child("Put your first\nsound on air."),
-                            )
-                            .child(
-                                div()
-                                    .max_w_96()
-                                    .text_sm()
-                                    .line_height(relative(1.55))
-                                    .text_color(p.ink_muted)
-                                    .child(
-                                        "Add an audio file and turn it into a pad on your console. You can also drop it here.",
-                                    ),
-                            )
-                            .child(add.primary())
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .text_color(p.ink_muted)
-                                    .child(Icon::new(AppIcon::FileMusic).size_3p5())
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .child("MP3 · WAV · OGG · FLAC"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_48()
-                            .self_stretch()
-                            .p_5()
-                            .bg(p.console)
-                            .rounded_tr(cx.theme().radius_lg)
-                            .rounded_br(cx.theme().radius_lg)
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(p.cream_muted)
-                                            .child("SLOT 01"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(cx.theme().radius)
-                                            .border_1()
-                                            .border_color(p.console_line)
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(p.cream_muted)
-                                            .child("EMPTY"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_2xl()
-                                    .text_color(p.cream)
-                                    .line_height(relative(1.1))
-                                    .child("Waiting for\nthe first file."),
-                            )
-                            .child(
-                                h_flex()
-                                    .h_8()
-                                    .items_end()
-                                    .gap_1()
-                                    .children((0..24).map(|index| {
-                                        let height = 4.0
-                                            + ((index as f32 * 0.73).sin().abs() * 22.0)
-                                            + ((index as f32 * 0.21).cos().abs() * 8.0);
-                                        div()
-                                            .flex_1()
-                                            .h(px(height))
-                                            .rounded_full()
-                                            .bg(if index % 7 == 0 {
-                                                p.cream_muted.opacity(0.4)
-                                            } else {
-                                                p.console_line
-                                            })
-                                    })),
-                            ),
-                    ),
-            )
+    render_shortcut_capture(s, &k, &mut layer);
+    if let Some(trigger) = render_pad_menu(s, &k, &mut layer) {
+        root = root.child(trigger);
     }
-
-    fn render_grid(
-        &mut self,
-        indices: &[usize],
-        tile_width: f32,
-        tile_height: f32,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let sounds: Vec<(usize, Sound)> = indices
-            .iter()
-            .filter_map(|&index| self.sounds.get(index).map(|sound| (index, sound.clone())))
-            .collect();
-        let mut tiles = Vec::with_capacity(sounds.len());
-        for (index, sound) in sounds.iter() {
-            tiles.push(
-                self.render_sound_tile(*index, sound, tile_width, tile_height, cx)
-                    .into_any_element(),
-            );
-        }
-
-        div()
-            .id(("sound-grid", self.page))
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .bg(p.paper)
-            .child(
-                div()
-                    .w_full()
-                    .px_5()
-                    .pt_3()
-                    .pb_5()
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_3()
-                    .children(tiles),
-            )
+    if let Some(el) = render_notification(s, &k) {
+        root = root.child(el);
     }
-
-    fn render_sound_tile(
-        &mut self,
-        index: usize,
-        sound: &Sound,
-        tile_width: f32,
-        tile_height: f32,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette();
-        let id = sound.id;
-        let app = cx.entity().downgrade();
-        let selected = self.selected_id == Some(id);
-        let hovered = self.hovered_sound == Some(id);
-        let tile_bg = if selected {
-            p.tile_active
-        } else if hovered {
-            p.tile_hover
-        } else {
-            p.tile
-        };
-        let playing = self.is_sound_playing(id);
-        let progress = self
-            .transport
-            .as_ref()
-            .filter(|transport| transport.sound_id == id)
-            .map(|transport| {
-                if transport.duration > 0.0 {
-                    (transport.position / transport.duration).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-            .unwrap_or(0.0);
-        let loading = matches!(sound.status, SoundStatus::Loading);
-        let failed = matches!(sound.status, SoundStatus::Failed(_));
-        let title = sound.title.clone();
-        let shortcut = sound.shortcut.clone();
-        let capturing_shortcut = self.shortcut_target == Some(id);
-        let duration = if sound.is_ready() {
-            format_duration(sound.duration())
-        } else if loading {
-            "···".to_string()
-        } else {
-            "--:--".to_string()
-        };
-        let format = sound.format_label();
-        let waveform = if sound.waveform().is_empty() {
-            placeholder_waveform()
-        } else {
-            sound.waveform().to_vec()
-        };
-        let waveform = fit_peaks(&waveform, waveform_bar_capacity(tile_width));
-
-        let renaming = self.rename_target == Some(id);
-        let volume_slider = self.volume_sliders.get(&id).cloned();
-        let speed_slider = self.speed_sliders.get(&id).cloned();
-        let speed_changed = (sound.playback_speed - 1.0).abs() > f32::EPSILON;
-        let speed_label = format_playback_speed(sound.playback_speed);
-        let boosted = sound.volume > 1.0;
-        // The pad overlay owns every click above the volume row. It needs the
-        // waveform bounds so a click there can seek instead of toggling.
-        let waveform_seek = sound.is_ready() && !renaming;
-        let waveform_bounds: Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>> = Rc::new(Cell::new(None));
-        // The point under the pointer previews the seek: the row grows and the
-        // bars up to the pointer light up.
-        let waveform_hover = if waveform_seek {
-            self.waveform_hover
-                .filter(|hover| hover.sound_id == id)
-                .map(|hover| hover.ratio)
-        } else {
-            None
-        };
-        let duration_seconds = sound.duration();
-        let hover_time = waveform_hover.map(|ratio| format_time_precise(duration_seconds * ratio));
-        let speed_control = if renaming {
-            div().into_any_element()
-        } else if let Some(slider) = speed_slider {
-            let label = speed_label.clone();
-            let trigger = Button::new(("pad-speed", id))
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(if speed_changed { p.console_hi } else { p.tile })
-                        .foreground(if speed_changed {
-                            p.amber
-                        } else {
-                            p.cream_muted
-                        })
-                        .hover(p.tile_hover)
-                        .active(p.tile_active),
-                )
-                .small()
-                .px_1()
-                // Fixed width: the widest value ("0.25×") must never change the
-                // button's size between speed steps.
-                .w(px(44.0))
-                .rounded(cx.theme().radius)
-                .tab_stop(false)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(if speed_changed {
-                            p.amber
-                        } else {
-                            p.cream_muted
-                        })
-                        .child(speed_label.clone()),
-                )
-                .accessibility_label(format!("Playback speed {speed_label}"))
-                .tooltip(format!("Pad speed · {speed_label}"));
-            Popover::new(("pad-speed-popover", id))
-                .anchor(Anchor::BottomCenter)
-                .arrow(true)
-                .trigger(trigger)
-                .content(move |_, _, _| {
-                    let label = label.clone();
-                    v_flex()
-                        .w_56()
-                        .gap_3()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(p.cream_muted)
-                                        .child("PAD SPEED"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(if speed_changed { p.amber } else { p.cream })
-                                        .child(label),
-                                ),
-                        )
-                        .child(
-                            Slider::new(&slider)
-                                .bg(p.amber)
-                                .text_color(p.cream)
-                                .accessibility_label("Pad playback speed"),
-                        )
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .font_family(MONO_FONT)
-                                .text_xs()
-                                .text_color(p.cream_muted)
-                                .child("0.25×")
-                                .child("2×"),
-                        )
-                })
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
-        let eq_active = sound.eq_is_active();
-        let eq_control = if renaming {
-            div().into_any_element()
-        } else {
-            let eq_trigger = Button::new(("pad-eq", id))
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(if eq_active { p.console_hi } else { p.tile })
-                        .foreground(if eq_active { p.amber } else { p.cream_muted })
-                        .hover(p.tile_hover)
-                        .active(p.tile_active),
-                )
-                .small()
-                .px_1()
-                .w(px(32.0))
-                .rounded(cx.theme().radius)
-                .tab_stop(false)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(if eq_active { p.amber } else { p.cream_muted })
-                        .child("EQ"),
-                )
-                .accessibility_label(if eq_active {
-                    "Pad equalizer, shaping the sound"
-                } else {
-                    "Pad equalizer"
-                })
-                .tooltip("Pad EQ");
-            let eq_bounds: Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>> = Rc::new(Cell::new(None));
-            let app = app.clone();
-            let eq_bands = sound.eq;
-            let eq_focus = self
-                .eq_drag
-                .filter(|drag| drag.sound_id == id)
-                .map(|drag| drag.band)
-                .or(self.eq_hover);
-            let eq_dragging = self.eq_drag.is_some_and(|drag| drag.sound_id == id);
-            Popover::new(("pad-eq-popover", id))
-                .anchor(Anchor::BottomCenter)
-                .arrow(true)
-                .trigger(eq_trigger)
-                .content(move |_, _, _| {
-                    render_eq_panel(
-                        id,
-                        eq_bands,
-                        app.clone(),
-                        eq_bounds.clone(),
-                        eq_focus,
-                        eq_dragging,
-                    )
-                })
-                .into_any_element()
-        };
-        let content = div()
-            .size_full()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                // Fixed height: the drag handle in the top-right corner is
-                // positioned absolutely, so both are anchored to the same
-                // 28px band (content `p_4` + this row) to stay vertically
-                // centered together.
-                h_flex()
-                    .h_7()
-                    .flex_shrink_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .pr(px(36.0))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(cx.theme().radius)
-                                    .border_1()
-                                    .border_color(if selected { p.blue } else { p.console_line })
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(if selected { p.cream } else { p.cream_muted })
-                                    .child(format!("{:02}", index + 1)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.cream_muted)
-                                    .child(format),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(if hover_time.is_some() {
-                                p.cream
-                            } else {
-                                p.cream_muted
-                            })
-                            .child(hover_time.clone().unwrap_or_else(|| duration.clone())),
-                    ),
-            )
-            .child(if renaming {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(Input::new(&self.rename_input).w_full())
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(DISPLAY_FONT)
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if failed { p.signal } else { p.cream })
-                            .truncate()
-                            .child(title.clone()),
-                    )
-                    .when_some(shortcut.clone(), |this, shortcut| {
-                        this.child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(108.0))
-                                .truncate()
-                                .px_1()
-                                .py_0p5()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(if capturing_shortcut {
-                                    p.amber
-                                } else {
-                                    p.console_line
-                                })
-                                .font_family(MONO_FONT)
-                                .text_xs()
-                                .text_color(if capturing_shortcut {
-                                    p.amber
-                                } else {
-                                    p.cream_muted
-                                })
-                                .child(shortcut.label()),
-                        )
-                    })
-                    .into_any_element()
-            })
-            .child({
-                if failed {
-                    let error = match &sound.status {
-                        SoundStatus::Failed(error) => error.clone(),
-                        _ => SharedString::from("Read error"),
-                    };
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .h_6()
-                        .w_full()
-                        .child(
-                            h_flex().size_full().items_end().gap_1().child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.signal)
-                                    .child(error),
-                            ),
-                        )
-                        .into_any_element()
-                } else {
-                    let peaks = waveform.clone();
-                    let grow_target = if waveform_hover.is_some() {
-                        px(1.0)
-                    } else {
-                        px(0.0)
-                    };
-                    let seek_bounds = waveform_seek.then(|| waveform_bounds.clone());
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .w_full()
-                        // The spring keeps the zoom smooth even when the pointer
-                        // leaves before the row has finished growing.
-                        .with_spring(
-                            ("waveform-grow", id),
-                            SpringAnimation::new(WAVEFORM_GROW_SPRING)
-                                .to(grow_target)
-                                .with_epsilon(0.004),
-                            move |row, grow: gpui_kit::Pixels| {
-                                let grow = f32::from(grow).clamp(0.0, 1.0);
-                                let row = row
-                                    .h(rems(WAVEFORM_ROW_REMS + WAVEFORM_GROW_REMS * grow))
-                                    .child(waveform_band(
-                                        &peaks,
-                                        playing,
-                                        progress,
-                                        waveform_hover,
-                                        grow,
-                                        p,
-                                    ));
-                                if let Some(bounds_store) = seek_bounds.clone() {
-                                    row.child(
-                                        // The canvas only reports the row bounds
-                                        // so a click can be turned into a clip
-                                        // position.
-                                        canvas(
-                                            |bounds, _, _| bounds,
-                                            move |bounds, _, _, _| {
-                                                bounds_store.set(Some(bounds));
-                                            },
-                                        )
-                                        .absolute()
-                                        .inset_0(),
-                                    )
-                                } else {
-                                    row
-                                }
-                            },
-                        )
-                        .into_any_element()
-                }
-            })
-            .child(div().flex_1())
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Icon::new(if sound.volume <= 0.0 {
-                                    AppIcon::VolumeX
-                                } else {
-                                    AppIcon::Volume2
-                                })
-                                .size_3()
-                                .text_color(p.cream_muted),
-                            )
-                            .child(
-                                // Padding keeps the round thumb, which is wider than
-                                // the track, clear of both the speaker icon and the
-                                // percentage label at the ends of its travel.
-                                div().flex_1().min_w_0().px_2().when_some(
-                                    volume_slider.clone(),
-                                    |this, slider| {
-                                        this.child(
-                                            Slider::new(&slider)
-                                                .bg(if boosted { p.amber } else { p.blue })
-                                                .text_color(p.cream),
-                                        )
-                                    },
-                                ),
-                            )
-                            .child(if self.volume_target == Some(id) {
-                                // Clicked: the percentage becomes a text
-                                // input. Enter commits, Escape cancels.
-                                div()
-                                    .w_16()
-                                    .flex_shrink_0()
-                                    .child(
-                                        Input::new(&self.volume_input)
-                                            .w_full()
-                                            .font_family(MONO_FONT)
-                                            .text_xs(),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .id(("pad-volume-value", id))
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .rounded(cx.theme().radius)
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(if boosted { p.amber } else { p.cream_muted })
-                                    .hover(|this| {
-                                        this.bg(p.cream.opacity(0.06)).text_color(p.cream)
-                                    })
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Click to type a value").build(window, cx)
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.begin_volume_edit(id, window, cx);
-                                        },
-                                    ))
-                                    .child(format_percent(sound.volume))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(speed_control)
-                    .child(eq_control)
-                    .child(if renaming {
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new(("rename-save", id))
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .color(p.blue)
-                                            .foreground(p.cream)
-                                            .hover(p.blue_hover)
-                                            .active(p.blue_active),
-                                    )
-                                    .small()
-                                    .icon(Icon::new(AppIcon::Check))
-                                    .accessibility_label("Save name")
-                                    .tooltip("Save name")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.commit_rename(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("rename-cancel", id))
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .color(p.console_hi)
-                                            .foreground(p.cream)
-                                            .hover(p.tile_hover)
-                                            .active(p.tile_active),
-                                    )
-                                    .small()
-                                    .icon(Icon::new(AppIcon::X))
-                                    .accessibility_label("Cancel rename")
-                                    .tooltip("Cancel rename")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_rename(window, cx);
-                                    })),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id(("tile-toggle", id))
-                            .size_6()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_sound(id, window, cx);
-                            }))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if playing { p.signal } else { p.console_line })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(if playing {
-                                // A plain rounded square centers the stop glyph
-                                // inside the circular hit target.
-                                div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded(px(1.5))
-                                    .border_1()
-                                    .border_color(p.signal)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(AppIcon::Play)
-                                    .size_3()
-                                    .text_color(p.cream)
-                                    .into_any_element()
-                            })
-                            .into_any_element()
-                    }),
-            );
-
-        let interaction_layer = if renaming {
-            div().into_any_element()
-        } else {
-            let waveform_bounds = waveform_bounds.clone();
-            let cursor = if waveform_hover.is_some() {
-                CursorStyle::ResizeLeftRight
-            } else {
-                CursorStyle::PointingHand
-            };
-            div()
-                .id(("sound-interaction", id))
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom(px(38.0))
-                .cursor(cursor)
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    let position = match event {
-                        ClickEvent::Mouse(event) => Some(event.down.position),
-                        ClickEvent::Touch(event) => Some(event.position),
-                        ClickEvent::Keyboard(_) => None,
-                    };
-                    if let (Some(position), Some(bounds)) = (position, waveform_bounds.get())
-                        && let Some(ratio) = super::waveform_seek_ratio(&bounds, position)
-                    {
-                        this.seek_from_waveform(id, ratio, window, cx);
-                        return;
-                    }
-                    this.activate_sound(id, window, cx);
-                }))
-                .on_drag(TileDrag { id }, {
-                    let title = title.clone();
-                    move |_, _, _, cx| {
-                        cx.new(|_| SoundDragPreview {
-                            title: title.clone(),
-                        })
-                    }
-                })
-                .into_any_element()
-        };
-
-        // A dedicated 9x9 handle owns the top-right corner: it is the only
-        // spot that shows the hand cursor, so a plain hover still reads as a
-        // playable pad. `top_3` centers it on the header row (content `p_4`
-        // padding + the row's fixed `h_7`), keeping number, format, duration
-        // and this handle on the same line.
-        let drag_handle = if renaming {
-            div().into_any_element()
-        } else {
-            div()
-                .id(("sound-drag", id))
-                .absolute()
-                .top_3()
-                .right_1()
-                .size_9()
-                .rounded(cx.theme().radius)
-                .flex()
+    // The reorder ghost rides the overlay layer: painted after the whole
+    // view, it stays above neighboring pads instead of disappearing under
+    // the next row when the pointer crosses it.
+    if let Some(drag) = s.tile_drag
+        && let Some(sound) = s.sounds.iter().find(|sound| sound.id == drag.dragged)
+    {
+        let x = (drag.window.0 - 110.0).clamp(8.0, (size.0 - 228.0).max(8.0));
+        let y = (drag.window.1 - 18.0).clamp(8.0, (size.1 - 44.0).max(8.0));
+        layer.push(
+            row()
+                .key("drag-ghost")
+                .w(220.0)
+                .gap(8.0)
                 .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|this| this.bg(p.cream.opacity(0.06)))
-                .on_drag(TileDrag { id }, {
-                    let title = title.clone();
-                    move |_, _, _, cx| {
-                        cx.new(|_| SoundDragPreview {
-                            title: title.clone(),
-                        })
-                    }
-                })
+                .px(12.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(p().console_hi)
+                .border(1.0, p().blue)
+                .shadow(4.0, 8.0, Color::BLACK.alpha(0.35))
+                .absolute(x, y)
+                .child(ic_el(&theme::icons::GRIP_VERTICAL, 16.0, p().cream_muted))
                 .child(
-                    Icon::new(AppIcon::Grip)
-                        .size_3p5()
-                        .text_color(p.cream_muted.opacity(0.7)),
-                )
-                .into_any_element()
-        };
-
-        let tile_body = div()
-            .id(("sound-tile", id))
-            .relative()
-            .w_full()
-            .h_full()
-            .rounded(cx.theme().radius_lg)
-            .bg(tile_bg)
-            .border_1()
-            .border_color(if selected || renaming {
-                p.blue
-            } else if capturing_shortcut {
-                p.amber
-            } else if hovered {
-                p.cream_muted.opacity(0.45)
-            } else {
-                p.console_line
-            })
-            .child(content)
-            .child(interaction_layer)
-            .child(drag_handle);
-
-        // Only the tile hosting the inline volume editor reports its bounds,
-        // so a click anywhere else can dismiss the editor.
-        let tile_body = if self.volume_target == Some(id) {
-            tile_body.child(
-                canvas(|bounds, _, _| bounds, {
-                    let bounds_store = self.volume_edit_bounds.clone();
-                    move |bounds, _, _, _| {
-                        bounds_store.set(Some(bounds));
-                    }
-                })
-                .absolute()
-                .inset_0(),
-            )
-        } else {
-            tile_body
-        };
-
-        let rename_disabled = self.trim_target.is_some();
-        let trim_disabled = loading || failed || self.rename_target.is_some();
-        let shortcut_disabled = self.trim_target.is_some() || self.rename_target.is_some();
-
-        let wrapper = div()
-            .id(("sound-wrap", id))
-            .w(px(tile_width))
-            .h(px(tile_height))
-            .flex_shrink_0()
-            .on_hover(cx.listener(move |this, is_hovered, _, cx| {
-                let next = if *is_hovered {
-                    Some(id)
-                } else if this.hovered_sound == Some(id) {
-                    None
-                } else {
-                    this.hovered_sound
-                };
-                if this.hovered_sound != next {
-                    this.hovered_sound = next;
-                    cx.notify();
-                }
-                // Leaving the pad ends the preview even when the pointer exits
-                // through a gap that produces no further move events.
-                if !*is_hovered
-                    && this
-                        .waveform_hover
-                        .is_some_and(|hover| hover.sound_id == id)
-                {
-                    this.clear_waveform_hover(cx);
-                }
-            }))
-            .on_mouse_move(cx.listener({
-                let waveform_bounds = waveform_bounds.clone();
-                move |this, event: &MouseMoveEvent, _, cx| {
-                    // While a button is held the pad is being dragged, not
-                    // scrubbed: leave the preview where the press landed.
-                    if !waveform_seek || event.pressed_button.is_some() {
-                        return;
-                    }
-                    let ratio = waveform_bounds
-                        .get()
-                        .and_then(|bounds| super::waveform_seek_ratio(&bounds, event.position));
-                    this.preview_waveform_hover(id, ratio, cx);
-                }
-            }));
-
-        if renaming {
-            return wrapper.child(tile_body).into_any_element();
-        }
-
-        wrapper
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    if this.selected_id != Some(id) {
-                        this.selected_id = Some(id);
-                        this.save_state();
-                        cx.notify();
-                    }
-                }),
-            )
-            .drag_over::<TileDrag>(|this, _, _, _| this.opacity(0.55))
-            .on_drop::<TileDrag>({
-                let app = app.clone();
-                move |drag, _window, cx| {
-                    let _ = app.update(cx, |this, cx| {
-                        this.move_sound(drag.id, id, cx);
-                    });
-                }
-            })
-            .child(tile_body)
-            .context_menu({
-                let app = app.clone();
-                move |menu, _, _| {
-                    let rename = app.clone();
-                    let trim = app.clone();
-                    let remove = app.clone();
-                    let set_shortcut = app.clone();
-                    let clear_shortcut = app.clone();
-                    menu.item(
-                        PopupMenuItem::new(if shortcut.is_some() {
-                            "Change shortcut…"
-                        } else {
-                            "Set shortcut…"
-                        })
-                        .icon(Icon::new(AppIcon::Keyboard))
-                        .disabled(shortcut_disabled)
-                        .on_click(move |_, window, cx| {
-                            let _ = set_shortcut.update(cx, |this, cx| {
-                                this.begin_shortcut_capture(id, window, cx);
-                            });
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Clear shortcut")
-                            .icon(Icon::new(AppIcon::KeyboardOff))
-                            .disabled(shortcut.is_none() || shortcut_disabled)
-                            .on_click(move |_, _, cx| {
-                                let _ = clear_shortcut.update(cx, |this, cx| {
-                                    this.clear_shortcut(id, cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Rename")
-                            .icon(Icon::new(AppIcon::Pencil))
-                            .disabled(rename_disabled)
-                            .on_click(move |_, window, cx| {
-                                let _ = rename.update(cx, |this, cx| {
-                                    this.begin_rename(id, window, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Trim")
-                            .icon(Icon::new(AppIcon::Scissors))
-                            .disabled(trim_disabled)
-                            .on_click(move |_, window, cx| {
-                                let _ = trim.update(cx, |this, cx| {
-                                    this.open_trim_for(id, window, cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Delete")
-                            .icon(Icon::new(AppIcon::Trash))
-                            .on_click(move |_, window, cx| {
-                                let _ = remove.update(cx, |this, cx| {
-                                    this.remove_sound(id, window, cx);
-                                });
-                            }),
-                    )
-                }
-            })
-            .into_any_element()
+                    text(sound.title.clone())
+                        .key("ghost-title")
+                        .font(type_::BODY_SEMIBOLD)
+                        .color(p().cream)
+                        .truncate()
+                        .grow(1.0),
+                ),
+        );
     }
 
-    fn render_routing(&mut self, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let output_ready = self.output_device.is_some();
-        let output_virtual = self.output_is_virtual();
-        let input_ready = self.input_device.is_some();
-        let mic_level = normalize_peak(self.mic_level);
-        let peak_db = peak_to_db(self.output_level_l.max(self.output_level_r));
-        let peak_label = peak_db
-            .map(|db| format!("{db:>5.1}"))
-            .unwrap_or_else(|| "  −∞  ".to_string());
+    rune_kit::root(root, layer)
+}
 
-        let refresh = Button::new("refresh-devices")
-            .icon(Icon::new(AppIcon::RefreshCw))
-            .small()
-            .ghost()
-            .accessibility_label("Refresh audio devices")
-            .tooltip("Refresh audio devices")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.refresh_devices(window, cx);
-            }));
-
-        let output_select = Select::new(&self.output_select)
-            .w_full()
-            .accessibility_label("Audio output")
-            .icon(Icon::new(AppIcon::Cable))
-            .placeholder("No output")
-            .disabled(self.output_devices.is_empty());
-
-        let input_select = Select::new(&self.input_select)
-            .w_full()
-            .accessibility_label("Input microphone")
-            .icon(Icon::new(AppIcon::Mic))
-            .placeholder("No microphone")
-            .disabled(self.input_devices.is_empty());
-
-        let monitor_select = Select::new(&self.monitor_select)
-            .w_full()
-            .accessibility_label("Headphone monitor")
-            .icon(Icon::new(AppIcon::Headphones))
-            .placeholder("No monitor")
-            .disabled(self.output_device.is_none());
-
-        let (route_label, route_color, route_hint) = if !output_ready {
-            ("NO OUTPUT", p.signal, "Connect a device and press refresh.")
-        } else if output_virtual {
-            (
-                "VIRTUAL MICROPHONE",
-                p.green,
-                "In Discord, select the cable's Output side as your microphone.",
-            )
-        } else {
-            (
-                "DIRECT OUTPUT",
-                p.amber,
-                "Choose a virtual cable to send sounds to the microphone.",
-            )
-        };
-
-        let output_block = div()
-            .v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(field_label("SOUND OUTPUT", p.ink_muted))
-                    .child(refresh),
-            )
-            .child(output_select)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().size_1p5().rounded_full().bg(route_color))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(route_color)
-                            .child(route_label),
-                    ),
-            )
-            .when(!output_virtual, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .line_height(relative(1.35))
-                        .text_color(p.ink_muted)
-                        .child(route_hint),
-                )
-            });
-
-        let input_block = div()
-            .v_flex()
-            .gap_1()
-            .child(field_label("VOICE INPUT", p.ink_muted))
-            .child(input_select)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(if input_ready { p.ink_muted } else { p.signal })
-                            .child(if input_ready {
-                                self.input_summary()
-                            } else {
-                                SharedString::from("No input")
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.ink_muted)
-                                    .child("SIGNAL"),
-                            )
-                            .child(
-                                div().w_16().h_1().rounded_full().bg(p.line).child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(mic_level.clamp(0.0, 1.0)))
-                                        .rounded_full()
-                                        .bg(p.green),
-                                ),
-                            ),
-                    ),
-            );
-
-        let monitor_active = self.monitor_device.is_some();
-        let monitor_block = div()
-            .v_flex()
-            .gap_1()
-            .child(field_label("HEADPHONE MONITOR", p.ink_muted))
-            .child(monitor_select)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(p.ink_muted)
-                            .child("HEAR THE MIX IN HEADPHONES"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(div().size_1p5().rounded_full().bg(if monitor_active {
-                                p.green
-                            } else {
-                                p.line_strong
-                            }))
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(if monitor_active { p.green } else { p.ink_muted })
-                                    .child(if monitor_active { "ON" } else { "OFF" }),
-                            ),
-                    ),
-            );
-
-        let headphones_only = h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .border_t_1()
-            .border_color(p.line)
-            .pt_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .v_flex()
-                    .gap_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.ink)
-                            .child("Headphones only"),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .line_height(relative(1.25))
-                            .text_color(if self.headphones_only {
-                                p.green
-                            } else {
-                                p.ink_muted
-                            })
-                            .child(if self.headphones_only {
-                                "SOUNDS SKIP THE VIRTUAL MIC"
-                            } else {
-                                "Sounds also go to the virtual mic"
-                            }),
-                    ),
-            )
-            .child(
-                div().flex_shrink_0().child(
-                    Switch::new("headphones-only")
-                        .checked(self.headphones_only)
-                        .disabled(!monitor_active)
-                        .accessibility_label("Play the sounds on the headphones only")
-                        .on_change(cx.listener(|this, checked, window, cx| {
-                            this.toggle_headphones_only(*checked, window, cx);
-                        })),
-                ),
-            );
-
-        let voice_mix = h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .border_t_1()
-            .border_color(p.line)
-            .pt_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .v_flex()
-                    .gap_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.ink)
-                            .child("Mix my voice"),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .line_height(relative(1.25))
-                            .text_color(p.ink_muted)
-                            .child("Voice + sounds on one channel"),
-                    ),
-            )
-            .child(
-                div().flex_shrink_0().child(
-                    Switch::new("voice-mix")
-                        .checked(self.mic_monitor)
-                        .disabled(!input_ready)
-                        .accessibility_label("Mix the microphone with the sounds")
-                        .on_change(cx.listener(|this, checked, _, cx| {
-                            this.toggle_mic_monitor(*checked, cx);
-                        })),
-                ),
-            );
-
-        let plate = div()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(p.line)
-            .bg(p.paper_hi)
-            .p_3()
-            .v_flex()
-            .gap_2()
-            .child(output_block)
-            .child(div().h(px(1.0)).w_full().bg(p.line))
-            .child(input_block)
-            .child(monitor_block)
-            .child(headphones_only)
-            .child(voice_mix);
-
-        let error_note = self.audio_error.as_ref().map(|error| {
-            div()
-                .rounded(cx.theme().radius)
-                .bg(p.signal_soft)
-                .border_1()
-                .border_color(p.signal.opacity(0.35))
-                .px_3()
-                .py_2()
-                .text_xs()
-                .line_height(relative(1.4))
-                .text_color(p.ink)
-                .child(error.clone())
+fn render_title_bar(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
+    let hamburger = IconButton::new(&ic::MENU)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .side(28.0)
+        .expanded(s.nav_menu_open)
+        .label("Navigation menu")
+        .help("Soundboard / Settings")
+        .on_press(|s: &mut SoundboardApp, _: &mut Tx| {
+            s.nav_menu_open = !s.nav_menu_open;
+        })
+        .build(k)
+        .key("hamburger");
+    let mut settings_item = MenuItem::new("Settings")
+        .key("nav-settings")
+        .icon(&ic::SETTINGS_GEAR)
+        .checked(s.settings_open)
+        .on_select(|s: &mut SoundboardApp| {
+            s.nav_menu_open = false;
+            s.toggle_settings();
         });
-
-        let meter_card = div()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(p.console_line)
-            .bg(p.meter_face)
-            .p_3()
-            .v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(p.cream_muted)
-                            .child("OUTPUT LEVEL"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.amber)
-                                    .child(peak_label),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.cream_muted)
-                                    .child("dB"),
-                            ),
-                    ),
-            )
-            .child(vu_meter(self.output_level_l, self.output_level_r))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .px_1()
-                    .font_family(MONO_FONT)
-                    .text_xs()
-                    .text_color(p.cream_muted.opacity(0.55))
-                    .children(["-48", "-24", "-12", "-6", "0"].map(|label| div().child(label))),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(p.console_line)
-                    .pt_2()
-                    .child(legend_dot(p.amber, "L"))
-                    .child(legend_dot(p.green, "R"))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(p.cream_muted)
-                            .child(if self.headphones_only {
-                                "HEADPHONES ONLY"
-                            } else if output_virtual {
-                                "ROUTING ACTIVE"
-                            } else {
-                                "MONITOR ONLY"
-                            }),
-                    ),
-            );
-
-        div()
-            .w(rems(ROUTING_PANEL_WIDTH_REM))
-            .h_full()
-            .flex_shrink_0()
-            .min_h_0()
-            .bg(p.console)
-            .border_l_1()
-            .border_color(p.console_line)
-            .child(
-                div()
-                    .id("routing-scroll")
-                    .h_full()
-                    .overflow_y_scrollbar()
-                    .child(
-                        div()
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .min_h_full()
-                            .gap_3()
-                            .when_some(error_note, |this, note| this.child(note))
-                            .child(plate)
-                            .child(meter_card),
-                    ),
-            )
+    if s.available_update.is_some() {
+        settings_item = settings_item.badge("Update");
     }
+    let nav_trigger = Menu::new("nav-menu")
+        .trigger(hamburger)
+        .open(s.nav_menu_open)
+        .on_close(|s: &mut SoundboardApp| s.nav_menu_open = false)
+        .item(
+            MenuItem::new("Soundboard")
+                .key("nav-soundboard")
+                .icon(&theme::icons::LAYOUT_GRID)
+                .checked(!s.settings_open)
+                .on_select(|s: &mut SoundboardApp| {
+                    s.nav_menu_open = false;
+                    s.close_settings();
+                }),
+        )
+        .item(settings_item)
+        .build(k, layer);
 
-    fn render_settings(&mut self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let p = palette();
+    row()
+        .key("titlebar")
+        .h(TITLE_H)
+        .w_full()
+        .fill(p().console)
+        .child(
+            el().key("hamburger-wrap")
+                .h_full()
+                .pl(8.0)
+                .center_y()
+                .child(nav_trigger),
+        )
+        .child(
+            el().key("titlebar-drag")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .window_drag(),
+        )
+}
 
-        let header = h_flex()
-            .justify_between()
-            .items_end()
+fn render_library(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
+    if s.sounds.is_empty() {
+        return render_empty_state(s, k);
+    }
+    let metrics = LibraryMetrics::for_viewport(
+        s.viewport().0,
+        s.viewport().1,
+        REM,
+        !s.page_size.is_infinite(),
+    );
+    let per_page = s.per_page();
+    let filtered = s.filtered_sound_indices();
+    let total_pages = filtered.len().div_ceil(per_page.max(1)).max(1);
+    let page = s.page.min(total_pages - 1);
+    let start = page * per_page;
+    let end = ((page + 1) * per_page).min(filtered.len());
+    let page_indices: Vec<usize> = filtered[start.min(end)..end].to_vec();
+
+    let mut body = col()
+        .key("library")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .radius(PANE_RADIUS)
+        .fill(p().paper)
+        .shadow(6.0, 10.0, Color::BLACK.alpha(0.4))
+        .clip_rounded(PANE_RADIUS);
+    if s.trim_target.is_some() {
+        body = body.child(render_trim_editor(s, k));
+    }
+    body = body
+        .child(render_library_toolbar(s, k, layer, page, total_pages))
+        .child(if filtered.is_empty() {
+            render_no_results(s, k)
+        } else {
+            render_grid(s, k, layer, &metrics, &page_indices, page, total_pages)
+        });
+    body
+}
+
+fn render_library_toolbar(
+    s: &SoundboardApp,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    page: usize,
+    total_pages: usize,
+) -> El {
+    let count = s.sounds.len();
+    let count_text = match count {
+        0 => "No sounds".to_string(),
+        1 => "1 sound".to_string(),
+        n => format!("{n} sounds"),
+    };
+    let labels = page_size_labels();
+    let current = s.page_size.label();
+    let page_size_select = Select::new("page-size", &labels)
+        .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(ControlSize::Small)
+        .width(116.0)
+        .label("Sounds per page")
+        .current(Some(current.as_str()))
+        .open_state(&s.page_size_picker, |s: &mut SoundboardApp| {
+            &mut s.page_size_picker
+        })
+        .on_choose(|s: &mut SoundboardApp, v: &str, _| {
+            if let Some(size) = PageSize::from_label(v) {
+                s.change_page_size(size);
+            }
+        })
+        .build(k, layer);
+    let mut right = row().key("toolbar-right").gap(8.0).items_center();
+    if !s.page_size.is_infinite() && total_pages > 1 {
+        right = right.child(
+            text(format!("PAGE {} OF {}", page + 1, total_pages))
+                .key("page-label")
+                .font(type_::MONO_SMALL)
+                .color(p().ink_muted),
+        );
+    }
+    right = right
+        .child(field_label("PER PAGE"))
+        .child(page_size_select)
+        .child(
+            Button::new("Add sounds")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .icon(&ic::PLUS)
+                .help("Add sounds · Ctrl+O")
+                .on_press(|s: &mut SoundboardApp, tx: &mut Tx| s.open_file_dialog(tx))
+                .build(k)
+                .key("add-sounds"),
+        );
+    row()
+        .key("library-toolbar")
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .px(40.0)
+        .pt(20.0)
+        .pb(8.0)
+        .child(
+            TextInput::new(&s.search_edit)
+                .placeholder("Search by title")
+                .label("Search by title")
+                .leading_icon(&ic::MAGNIFYING_GLASS)
+                .clear_button()
+                .width(Some(320.0))
+                .on_edit(|s: &mut SoundboardApp| &mut s.search_edit)
+                .on_change(|s: &mut SoundboardApp, _: &mut Tx| {
+                    s.search_query = s.search_edit.text.clone();
+                    s.page = 0;
+                })
+                .build(k)
+                .key("search-input"),
+        )
+        .child(
+            text(count_text)
+                .key("sound-count")
+                .font(type_::MONO_SMALL)
+                .color(p().ink_muted),
+        )
+        .child(el().key("toolbar-spacer").grow(1.0))
+        .child(right)
+}
+
+fn render_no_results(s: &SoundboardApp, k: &Kit) -> El {
+    let _ = k;
+    let query = s.search_query.trim();
+    col()
+        .key("no-results")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .padding(32.0)
+        .center()
+        .child(
+            col()
+                .key("no-results-inner")
+                .max_w(384.0)
+                .items_center()
+                .gap(12.0)
+                .child(ic_el(&ic::MAGNIFYING_GLASS, 32.0, p().ink_muted))
+                .child(
+                    text("No sounds found")
+                        .key("no-results-title")
+                        .font(TextStyle::new(22.0, 600.0))
+                        .color(p().cream),
+                )
+                .child(
+                    text(format!("No titles match “{query}”."))
+                        .key("no-results-hint")
+                        .font(type_::BODY)
+                        .color(p().ink_muted)
+                        .wrap(),
+                )
+                .child(small_button(k, "Clear search", false, true, |s, _| {
+                    s.clear_search();
+                })),
+        )
+}
+
+fn render_grid(
+    s: &SoundboardApp,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    metrics: &LibraryMetrics,
+    page_indices: &[usize],
+    page: usize,
+    total_pages: usize,
+) -> El {
+    let tile = metrics.tile_size_for_page(page_indices.len(), page_indices.len().max(1));
+    let page_ids: Vec<SoundId> = page_indices
+        .iter()
+        .filter_map(|index| s.sounds.get(*index))
+        .map(|sound| sound.id)
+        .collect();
+    // The grid padding shrank by exactly what the floating pane margins and
+    // the wider page rails add, so the Auto tile geometry is unchanged (see
+    // `LibraryMetrics::for_viewport`).
+    let mut grid = col()
+        .key("grid-inner")
+        .w_full()
+        .px(24.0)
+        .pt(8.0)
+        .pb(8.0)
+        .gap(TILE_GAP);
+    for (row_start, chunk) in page_indices.chunks(metrics.columns.max(1)).enumerate() {
+        let mut row_el = row()
+            .key(format!("grid-row-{row_start}"))
             .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .font_family(DISPLAY_FONT)
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.cream)
-                    .child("Settings"),
-            )
-            .child(
-                Button::new("close-settings")
-                    .label("Back to the board")
-                    .icon(Icon::new(AppIcon::ArrowLeft))
-                    .small()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
-            );
-
-        let nav = self.render_settings_nav(cx);
-        let body = match self.settings_section {
-            SettingsSection::Preferences => self.render_settings_preferences(cx),
-            SettingsSection::About => self.render_settings_about(cx),
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .bg(p.paper)
-            .px_5()
-            .py_4()
-            .child(header)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .gap_4()
-                    .child(nav)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .v_flex()
-                            .gap_3()
-                            .rounded(cx.theme().radius_lg)
-                            .border_1()
-                            .border_color(p.line)
-                            .bg(p.paper_hi)
-                            .p_4()
-                            .child(body),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The category list: one row per settings section.
-    fn render_settings_nav(&mut self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let p = palette();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for section in SettingsSection::ALL {
-            let selected = self.settings_section == section;
-            rows.push(
-                div()
-                    .id(("settings-section", section as usize))
-                    .w_full()
-                    .h_9()
-                    .px_3()
-                    .rounded(cx.theme().radius)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .bg(if selected { p.paper_lo } else { p.paper_hi })
-                    .hover(|this| this.bg(p.paper_lo))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.choose_settings_section(section, cx);
-                    }))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(if selected { p.cream } else { p.ink_muted })
-                            .child(section.label()),
-                    )
-                    .child(
-                        Icon::new(AppIcon::ChevronRight)
-                            .size_3()
-                            .text_color(if selected {
-                                p.blue
-                            } else {
-                                p.ink_muted.opacity(0.35)
-                            }),
-                    )
-                    .into_any_element(),
-            );
+            .gap(TILE_GAP)
+            .items_start();
+        for (offset, index) in chunk.iter().enumerate() {
+            let position = row_start * metrics.columns.max(1) + offset;
+            if let Some(sound) = s.sounds.get(*index) {
+                row_el = row_el.child(render_sound_tile(
+                    s,
+                    k,
+                    layer,
+                    sound,
+                    *index,
+                    position,
+                    &page_ids,
+                    tile,
+                    metrics.columns.max(1),
+                ));
+            }
         }
-
-        v_flex()
-            .w(px(232.0))
-            .flex_shrink_0()
-            .gap_1()
-            .children(rows)
-            .into_any_element()
+        grid = grid.child(row_el);
     }
-
-    fn render_settings_preferences(&mut self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let p = palette();
-
-        v_flex()
+    // Visible whenever the pads overflow the pane (Infinite mode, a fixed
+    // page taller than the window, an open speed panel), hidden when the
+    // page fits: `always_visible` still hides the bar when the content fits.
+    // (The EQ lives in a popup overlay, so it never makes the grid overflow.)
+    let bar_style = ScrollBarStyle::from_kit(k)
+        .always_visible()
+        .thumb(p().cream_muted.alpha(0.45))
+        .thumb_hover(p().cream_muted)
+        .thumb_press(p().cream);
+    let scroller = col()
+        .key("grid-scroll")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(p().paper)
+        .scroll(ScrollSpec::default())
+        .child(grid)
+        .scroll_bar_styled(bar_style);
+    if s.page_size.is_infinite() {
+        // One scrolling page: no rails, the grid takes the full width.
+        return row()
+            .key("grid-region")
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .min_w(0.0)
             .w_full()
-            .gap_5()
-            .child(settings_heading(
-                "Preferences",
-                "How the board behaves while you play.",
-                p.ink_muted,
-                None,
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_6()
-                    .border_t_1()
-                    .border_color(p.line)
-                    .pt_4()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.ink)
-                                    .child("Overlapping sounds"),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(640.0))
-                                    .text_sm()
-                                    .line_height(relative(1.45))
-                                    .text_color(p.ink_muted)
-                                    .child(
-                                        "A new pad plays on top of the one already on air instead of \
-                                         interrupting it, so a sting can sit under a voice or two \
-                                         clips can run together. Triggering the same pad again \
-                                         restarts it; stop or Esc still silences everything.",
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(if self.polyphonic {
-                                        p.green
-                                    } else {
-                                        p.ink_muted
-                                    })
-                                    .child(if self.polyphonic { "ON" } else { "OFF" }),
-                            )
-                            .child(
-                                Switch::new("polyphonic")
-                                    .checked(self.polyphonic)
-                                    .accessibility_label("Play pads on top of each other")
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.toggle_polyphonic(*checked, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
+            .child(scroller);
     }
-
-    /// Version, update check, release notes and where the bank lives, in one
-    /// category: they are all answers to "what am I running?".
-    fn render_settings_about(&mut self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let p = palette();
-        let release = self.latest_release.clone();
-        let newer = release.as_ref().is_some_and(|release| release.is_newer());
-        let downloading = self.update_downloading;
-        let installable = self.available_update.is_some() && !downloading;
-
-        let (status, status_color) = if self.checking_updates {
-            (
-                "Checking GitHub for the latest release…".to_string(),
-                p.ink_muted,
-            )
-        } else if let Some(error) = &self.update_check_error {
-            (error.to_string(), p.signal)
-        } else if let Some(release) = &release {
-            if newer {
-                if release.setup.is_some() {
-                    (
-                        format!(
-                            "v{} is ready: download it and the setup does the rest.",
-                            release.version
-                        ),
-                        p.green,
-                    )
-                } else {
-                    (
-                        format!("v{} is published without a Windows setup.", release.version),
-                        p.amber,
-                    )
-                }
-            } else {
-                (
-                    format!(
-                        "You are on the latest release, v{}.",
-                        update::CURRENT_VERSION
-                    ),
-                    p.ink_muted,
-                )
-            }
-        } else {
-            ("No release found on GitHub yet.".to_string(), p.ink_muted)
-        };
-
-        let latest_row = v_flex()
-            .gap_0p5()
-            .child(field_label("LATEST", p.ink_muted))
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_sm()
-                    .text_color(if newer { p.green } else { p.ink })
-                    .child(match &release {
-                        Some(release) => format!("v{}", release.version),
-                        None => "—".to_string(),
-                    }),
-            );
-
-        let build_row = v_flex()
-            .gap_0p5()
-            .child(field_label("BUILD", p.ink_muted))
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_sm()
-                    .text_color(if cfg!(debug_assertions) {
-                        p.amber
-                    } else {
-                        p.ink
-                    })
-                    .child(if cfg!(debug_assertions) {
-                        "Development"
-                    } else {
-                        "Release"
-                    }),
-            );
-
-        let check_button = Button::new("check-updates")
-            .label(if self.checking_updates {
-                "Checking…"
-            } else {
-                "Check for updates"
-            })
-            .icon(Icon::new(AppIcon::RefreshCw))
-            .small()
-            .ghost()
-            .disabled(self.checking_updates || downloading)
-            .on_click(cx.listener(|this, _, window, cx| this.check_updates(window, cx)));
-
-        let install_button = Button::new("install-update")
-            .label(if downloading {
-                "Downloading…"
-            } else {
-                "Install update"
-            })
-            .icon(Icon::new(AppIcon::CircleCheck))
-            .primary()
-            .small()
-            .disabled(!installable)
-            .on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx)));
-
-        let release_meta = match &release {
-            Some(release) => match release
-                .published_at
-                .as_deref()
-                .and_then(|stamp| stamp.get(..10))
-            {
-                Some(date) => format!("v{} · published {date}", release.version),
-                None => format!("v{}", release.version),
-            },
-            None => "Nothing to show yet".to_string(),
-        };
-
-        let open_on_github = Button::new("open-release")
-            .label("Open on GitHub")
-            .icon(Icon::new(AppIcon::ExternalLink))
-            .small()
-            .ghost()
-            .disabled(release.is_none())
-            .on_click(cx.listener(|this, _, _, cx| this.open_release_page(cx)));
-
-        let notes: AnyElement = if self.checking_updates && release.is_none() {
-            settings_placeholder("Checking GitHub…", p.ink_muted)
-        } else if let Some(error) = &self.update_check_error {
-            settings_placeholder(error.to_string(), p.signal)
-        } else if let Some(release) = &release {
-            if release.notes.trim().is_empty() {
-                settings_placeholder("This release has no notes.", p.ink_muted)
-            } else {
-                release_notes_body(&release.notes)
-            }
-        } else {
-            settings_placeholder(
-                "No published release to read. Publish one on GitHub and press Check for updates.",
-                p.ink_muted,
-            )
-        };
-
-        let profile = super::state_path()
-            .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Not available".to_string());
-
-        v_flex()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .gap_4()
-            .child(settings_heading(
-                format!("SimpleSoundboard {}", update::CURRENT_TAG),
-                "Version, updates, release notes and where the bank is saved.",
-                p.ink_muted,
-                None,
-            ))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .pt_1()
-                    .child(h_flex().gap_8().child(latest_row).child(build_row))
-                    .child(
-                        div()
-                            .text_sm()
-                            .line_height(relative(1.4))
-                            .text_color(status_color)
-                            .child(status),
-                    )
-                    .when_some(self.update_error.as_ref(), |this, error| {
-                        this.child(
-                            div()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(p.signal.opacity(0.4))
-                                .bg(p.signal_soft)
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .line_height(relative(1.4))
-                                .text_color(p.cream)
-                                .child(error.clone()),
-                        )
-                    })
-                    .child(h_flex().gap_2().child(check_button).child(install_button)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .v_flex()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(p.line)
-                    .pt_4()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_start()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(section_label("RELEASE NOTES", p.ink_muted))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(p.ink_muted)
-                                            .child(release_meta),
-                                    ),
-                            )
-                            .child(open_on_github),
-                    )
-                    .child(
-                        div()
-                            .id("release-notes")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scrollbar()
-                            .child(notes),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(field_label("SETTINGS FILE", p.ink_muted)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(p.ink_muted)
-                            .child(profile),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_transport(&mut self, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let selected = self.selected_sound();
-        let title = selected
-            .map(|sound| sound.title.clone())
-            .unwrap_or_else(|| SharedString::from("No sound selected"));
-        let subtitle = selected
-            .map(|sound| {
-                format!(
-                    "{} · {} · {}",
-                    sound.format_label(),
-                    format_duration(sound.duration()),
-                    sound.location_label()
-                )
-            })
-            .unwrap_or_else(|| "Choose a pad from the bank to start".to_string());
-
-        let current_dot = if self.is_playing() {
-            p.signal
-        } else if self.transport.is_some() {
-            p.amber
-        } else {
-            p.cream_muted.opacity(0.45)
-        };
-
-        let prev = console_icon_button(
-            cx,
-            "transport-prev",
-            AppIcon::SkipBack,
-            "Previous track",
-            !self.sounds.is_empty(),
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.previous(window, cx)));
-
-        let next = console_icon_button(
-            cx,
-            "transport-next",
-            AppIcon::SkipForward,
-            "Next track",
-            !self.sounds.is_empty(),
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.skip(1, window, cx)));
-
-        let stop = console_icon_button(
-            cx,
-            "transport-stop",
-            AppIcon::Square,
-            "Stop · Esc",
-            self.transport.is_some(),
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.stop_playback(window, cx)));
-
-        let play_icon = if self.is_playing() {
-            AppIcon::Pause
-        } else {
-            AppIcon::Play
-        };
-        let play_label = if self.is_playing() { "Pause" } else { "Play" };
-        let play = Button::new("transport-play")
-            .primary()
-            .size_10()
-            .p_0()
-            .rounded_full()
-            .accessibility_label(format!("{play_label} the selected track"))
-            .tooltip(format!("{play_label} · Ctrl+P"))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_playback(window, cx)))
-            .child(Icon::new(play_icon).size_4().text_color(p.cream));
-
-        let loop_color = if self.looping { p.amber } else { p.cream_muted };
-        let loop_button = Button::new("transport-loop")
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(if self.looping {
-                        p.console_hi
-                    } else {
-                        p.console
-                    })
-                    .foreground(loop_color)
-                    .hover(p.console_hi)
-                    .active(p.console_line),
-            )
-            .size_8()
-            .p_0()
-            .rounded(cx.theme().radius)
-            .icon(Icon::new(AppIcon::Repeat2).size_4().text_color(loop_color))
-            .accessibility_label("Loop the selected track")
-            .tooltip("Loop the track · Ctrl+L")
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_loop(cx)));
-
-        let mute_icon = if self.muted || self.master_volume <= 0.001 {
-            AppIcon::VolumeX
-        } else {
-            AppIcon::Volume2
-        };
-        let mute = console_icon_button(
-            cx,
-            "transport-mute",
-            mute_icon,
-            if self.muted { "Unmute" } else { "Mute" },
+    row()
+        .key("grid-region")
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .min_w(0.0)
+        .w_full()
+        .child(page_rail(
+            k,
+            "page-prev",
+            &ic::CHEVRON_LEFT,
+            "Previous page",
+            page > 0,
             true,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
+            |s, _| s.previous_page(),
+        ))
+        .child(scroller)
+        .child(page_rail(
+            k,
+            "page-next",
+            &ic::CHEVRON_RIGHT,
+            "Next page",
+            page + 1 < total_pages,
+            false,
+            |s, _| s.next_page(),
+        ))
+}
 
-        let volume_slider = Slider::new(&self.master_slider)
-            .bg(p.amber)
-            .text_color(p.cream)
-            .accessibility_label("Master volume");
-        let seek_slider = Slider::new(&self.seek_slider)
-            .bg(p.blue)
-            .text_color(p.cream)
-            .accessibility_label("Track position")
-            .disabled(self.selected_duration() <= 0.0);
-
-        let controls = h_flex()
-            .justify_center()
-            .items_center()
-            .gap_2()
-            .child(prev)
-            .child(play)
-            .child(stop)
-            .child(next)
-            .child(div().w_2())
-            .child(loop_button);
-
-        let timeline = h_flex()
-            .w_full()
-            .max_w_128()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_xs()
-                    .text_color(p.cream_muted)
-                    .child(self.playhead_time()),
-            )
-            .child(div().flex_1().min_w_0().child(seek_slider))
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_xs()
-                    .text_color(p.cream_muted)
-                    .child(format_duration(self.selected_duration())),
-            );
-
-        let volume = h_flex()
-            .w_56()
-            .flex_shrink_0()
-            .items_center()
-            .justify_end()
-            .gap_3()
-            .child(mute)
-            .child(
-                div()
-                    .v_flex()
-                    .gap_0()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w_32()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.cream_muted)
-                                    .child("MASTER"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(if self.muted { p.amber } else { p.cream_muted })
-                                    .child(self.volume_summary()),
-                            ),
-                    )
-                    .child(volume_slider),
-            );
-
-        h_flex()
-            .h_24()
-            .flex_shrink_0()
-            .w_full()
-            .px_5()
-            .gap_5()
-            .items_center()
-            .bg(p.console)
-            .border_t_1()
-            .border_color(p.console_line)
-            .child(
-                div()
-                    .w_64()
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().size_1p5().rounded_full().bg(current_dot))
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.cream_muted)
-                                    .child(if self.is_playing() {
-                                        "ON AIR"
-                                    } else if self.transport.is_some() {
-                                        "PAUSED"
-                                    } else {
-                                        "READY"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(DISPLAY_FONT)
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.cream)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(p.cream_muted)
-                            .child(subtitle),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .child(controls)
-                    .child(timeline),
-            )
-            .child(volume)
+fn page_rail(
+    k: &Kit,
+    key: &'static str,
+    icon: &'static rune::Icon,
+    label: &'static str,
+    enabled: bool,
+    // True for the left rail: the button hugs the rail's inner (right) edge,
+    // toward the grid, instead of the window edge.
+    inner_edge: bool,
+    on_press: impl Fn(&mut SoundboardApp, &mut Tx) + 'static,
+) -> El {
+    // A round, filled disc behind the chevron: the buttons stay readable at
+    // a glance (and, flush with the grid, a few points in from the sides).
+    let disc = el()
+        .key(format!("{key}-bg"))
+        .size(38.0, 38.0)
+        .radius(19.0)
+        .fill(if enabled {
+            p().paper_mid
+        } else {
+            p().paper_mid.alpha(0.45)
+        })
+        .shadow(2.0, 4.0, Color::BLACK.alpha(0.35))
+        .clip_rounded(19.0)
+        .center()
+        .child(
+            IconButton::new(icon)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .side(36.0)
+                .disabled(!enabled)
+                .label(label)
+                .help(label)
+                .on_press(on_press)
+                .build(k)
+                .key(key),
+        );
+    let rail = col()
+        .key(format!("{key}-rail"))
+        .w(PAGE_RAIL_W)
+        .h_full()
+        .justify_center();
+    if inner_edge {
+        rail.items_end().child(disc)
+    } else {
+        rail.items_start().child(disc)
     }
 }
 
 #[derive(Clone, Copy)]
-enum WindowControlAction {
-    Minimize,
-    Maximize,
-    Close,
+enum WaveformMode {
+    Idle,
+    Playing { progress: f32 },
+    Hover { ratio: f32 },
 }
 
-fn window_control_button(
-    cx: &mut gpui_kit::Context<SoundboardApp>,
-    id: &'static str,
-    icon: AppIcon,
-    hover_bg: Hsla,
-    active_bg: Hsla,
-    accessibility_label: &'static str,
-    action: WindowControlAction,
-) -> Button {
-    let p = palette();
-    Button::new(id)
-        .icon(Icon::new(icon).size_3p5().text_color(p.cream))
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(p.console)
-                .foreground(p.cream)
-                .hover(hover_bg)
-                .active(active_bg),
-        )
-        .w_12()
-        .h_full()
-        .p_0()
-        .rounded(px(0.0))
-        .tab_stop(false)
-        .accessibility_label(accessibility_label)
-        .on_click(move |_, window, _| match action {
-            WindowControlAction::Minimize => window.minimize_window(),
-            WindowControlAction::Maximize => toggle_window_expanded(window),
-            WindowControlAction::Close => window.remove_window(),
-        })
-}
+#[allow(clippy::too_many_arguments)]
+fn render_sound_tile(
+    s: &SoundboardApp,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    sound: &Sound,
+    global_index: usize,
+    page_position: usize,
+    page_ids: &[SoundId],
+    tile: super::TileSize,
+    columns: usize,
+) -> El {
+    let id = sound.id;
+    let renaming = s.rename_target == Some(id);
+    let selected = s.selected_id == Some(id);
+    let capturing = s.shortcut_target == Some(id);
+    let hovered = s.hovered_sound == Some(id);
+    let playing = s.is_sound_playing(id);
+    let ready = sound.is_ready();
+    let failed = matches!(sound.status, crate::model::SoundStatus::Failed(_));
+    let drag_target = s
+        .tile_drag
+        .as_ref()
+        .is_some_and(|drag| drag.target == Some(id) && drag.dragged != id);
 
-fn toggle_window_expanded(window: &Window) {
-    if window.is_fullscreen() {
-        window.toggle_fullscreen();
-    } else if window.is_maximized() {
-        restore_window(window);
+    let fill_color = if selected {
+        p().tile_active
+    } else if hovered {
+        p().tile_hover
     } else {
-        window.zoom_window();
+        p().tile
+    };
+    // Sections carry no resting outline (the fill tiers separate them); the
+    // border only appears for state: selected/renaming in blue, shortcut
+    // capture in amber.
+    let border_color = if selected || renaming {
+        p().blue
+    } else if capturing {
+        p().amber
+    } else {
+        fill_color
+    };
+
+    // Header: index and format on the left, duration on the right. The right
+    // padding reserves the drag-handle slot in the corner.
+    let hover_ratio = (s.waveform_hover.is_some_and(|hover| hover.sound_id == id))
+        .then(|| s.waveform_hover.unwrap().ratio);
+    let time_text = if hovered && ready {
+        match hover_ratio {
+            Some(ratio) => format_time_precise(sound.duration() * ratio),
+            None => format_duration(sound.duration()),
+        }
+    } else if ready {
+        format_duration(sound.duration())
+    } else if matches!(sound.status, crate::model::SoundStatus::Loading) {
+        "···".to_string()
+    } else {
+        "--:--".to_string()
+    };
+    let duration_el: El = if matches!(sound.status, crate::model::SoundStatus::Loading) {
+        Spinner::new().size(14.0).build(k).key("loading-spinner")
+    } else {
+        text(time_text)
+            .key("duration")
+            .font(type_::MONO_SMALL)
+            .color(if hover_ratio.is_some() && ready {
+                p().cream
+            } else {
+                p().cream_muted
+            })
+    };
+    let header = row()
+        .key("tile-header")
+        .w_full()
+        .h(28.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .pr(if renaming { 0.0 } else { 36.0 })
+        .on_press(move |s: &mut SoundboardApp| s.activate_sound(id))
+        .child(
+            row()
+                .key("tile-badges")
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Badge::new(format!("{:02}", global_index + 1))
+                        .variant(if selected {
+                            BadgeVariant::Accent
+                        } else {
+                            BadgeVariant::Neutral
+                        })
+                        .mono()
+                        .build(k)
+                        .key("index-badge"),
+                )
+                .child(
+                    text(sound.format_label())
+                        .key("format")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                ),
+        )
+        .child(duration_el);
+
+    // Title (or the inline rename field).
+    let title_row: El = if renaming {
+        TextInput::new(&s.rename_edit)
+            .placeholder("Pad name")
+            .label("Pad name")
+            .width(None)
+            .on_edit(|s: &mut SoundboardApp| &mut s.rename_edit)
+            .on_submit(|s: &mut SoundboardApp, _: &mut Tx| s.commit_rename())
+            .build(k)
+            .key(format!("rename-input-{id}"))
+            .grow(1.0)
+            .shrink()
+    } else {
+        let mut row_el = row()
+            .key("tile-title-row")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(sound.title.clone())
+                    .key("tile-title")
+                    .font(type_::TITLE)
+                    .color(if failed { p().signal } else { p().cream })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut SoundboardApp| s.activate_sound(id)),
+            );
+        if let Some(shortcut) = &sound.shortcut {
+            row_el = row_el.child(
+                Badge::new(shortcut.label())
+                    .variant(if capturing {
+                        BadgeVariant::Warning
+                    } else {
+                        BadgeVariant::Neutral
+                    })
+                    .mono()
+                    .build(k)
+                    .key("shortcut-badge"),
+            );
+        }
+        row_el
+    };
+
+    // Waveform or failure line.
+    let middle: El = if failed {
+        let message = match &sound.status {
+            crate::model::SoundStatus::Failed(message) => message.clone(),
+            _ => "Read error".to_string(),
+        };
+        row()
+            .key("tile-error")
+            .w_full()
+            .h(24.0)
+            .items_end()
+            .on_press(move |s: &mut SoundboardApp| s.activate_sound(id))
+            .child(
+                text(message)
+                    .key("error-text")
+                    .font(type_::MONO_SMALL)
+                    .color(p().signal)
+                    .truncate(),
+            )
+    } else {
+        let hover_this = hover_ratio.is_some();
+        let mode = if let Some(ratio) = hover_ratio {
+            WaveformMode::Hover { ratio }
+        } else if playing {
+            let progress = s
+                .transport
+                .as_ref()
+                .filter(|current| current.sound_id == id && current.duration > 0.0)
+                .map(|current| (current.position / current.duration).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            WaveformMode::Playing { progress }
+        } else {
+            WaveformMode::Idle
+        };
+        let peaks_source: &[f32] = if sound.waveform().is_empty() {
+            &[]
+        } else {
+            sound.waveform()
+        };
+        let capacity = waveform_bar_capacity(tile.width);
+        let peaks: Vec<f32> = if peaks_source.is_empty() {
+            fit_peaks(&placeholder_waveform(), capacity)
+        } else {
+            fit_peaks(peaks_source, capacity)
+        };
+        let wave_h = if hover_this { 44.0 } else { 26.0 };
+        canvas_with(move |[w, h], _scale| waveform_shape(&peaks, mode, w, h))
+            .key(format!("waveform-{id}"))
+            .w_full()
+            .h(wave_h)
+            .cursor(if hover_this {
+                Cursor::ResizeEw
+            } else {
+                Cursor::Pointer
+            })
+            .on_pointer_move_local(move |s: &mut SoundboardApp, ev, _| {
+                if s.rename_target.is_some() || ev.pressing {
+                    return;
+                }
+                let ready = s
+                    .sounds
+                    .iter()
+                    .any(|sound| sound.id == id && sound.is_ready());
+                if !ready {
+                    return;
+                }
+                s.preview_waveform_hover(id, waveform_ratio(ev.x, ev.w));
+            })
+            .on_hover_change(move |s: &mut SoundboardApp, hovered, _| {
+                if !hovered {
+                    s.clear_waveform_hover();
+                }
+            })
+            .on_drag(move |s: &mut SoundboardApp, d: &mut Drag, _| {
+                if d.phase != Phase::Down || s.rename_target.is_some() {
+                    return;
+                }
+                if let Some(ratio) = waveform_seek_ratio(d.x, d.y, d.w, d.h) {
+                    s.seek_from_waveform(id, ratio);
+                }
+            })
+    };
+
+    let mut tile_body = col()
+        .key("tile-body")
+        .w_full()
+        .h_full()
+        .padding(16.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(fill_color)
+        .border(1.0, border_color)
+        .child(header)
+        .child(title_row)
+        .child(middle)
+        .child(
+            el().key("tile-spacer")
+                .grow(1.0)
+                .w_full()
+                .on_press(move |s: &mut SoundboardApp| s.activate_sound(id)),
+        );
+
+    if s.speed_panel == Some(id) && !renaming {
+        tile_body = tile_body.child(render_speed_panel(s, k, sound));
     }
+    // The EQ is a popup anchored to the pad's EQ button (see
+    // `render_tile_controls`): it overlays the grid instead of growing it.
+    tile_body = tile_body.child(render_tile_controls(s, k, layer, sound, renaming));
+
+    // An open speed panel grows the tile instead of overflowing it; the flex
+    // spacer in the body absorbs the extra height above the panel.
+    let panel_extra = if s.speed_panel == Some(id) && !renaming {
+        120.0
+    } else {
+        0.0
+    };
+    let mut outer = el()
+        .key(format!("tile-{id}"))
+        .size(tile.width, tile.height + panel_extra)
+        .opacity(if drag_target { 0.55 } else { 1.0 })
+        .on_hover_change(move |s: &mut SoundboardApp, hovered, _| {
+            if hovered {
+                s.hovered_sound = Some(id);
+            } else if s.hovered_sound == Some(id) {
+                s.hovered_sound = None;
+            }
+        })
+        .on_secondary_press(move |s: &mut SoundboardApp, point, _| {
+            if s.rename_target.is_some() {
+                return;
+            }
+            s.selected_id = Some(id);
+            s.save_state();
+            s.menu = Some(PadMenu {
+                sound_id: id,
+                point,
+            });
+        })
+        .child(tile_body);
+
+    if !renaming {
+        let handle_dragging = s.tile_drag.is_some_and(|drag| drag.dragged == id);
+        let page_ids_owned = page_ids.to_vec();
+        outer = outer.child(
+            el().key("drag-handle")
+                .role("button")
+                .label("Reorder pad")
+                .focusable(true)
+                .size(36.0, 36.0)
+                .radius(8.0)
+                .center()
+                .cursor(if handle_dragging {
+                    Cursor::Grabbing
+                } else {
+                    Cursor::Grab
+                })
+                .hover(p().cream.alpha(0.06))
+                .absolute(tile.width - 40.0, 12.0)
+                .on_pointer_move(|s: &mut SoundboardApp, p: PointerPress| {
+                    s.last_pointer_window = (p.x, p.y);
+                })
+                .on_drag(self_tile_drag_handler(
+                    id,
+                    page_position,
+                    page_ids_owned,
+                    tile.width,
+                    tile.height,
+                    columns,
+                ))
+                .child(ic_el(
+                    &theme::icons::GRIP_VERTICAL,
+                    16.0,
+                    p().cream_muted.alpha(0.7),
+                )),
+        );
+    }
+
+    outer
 }
 
-#[cfg(windows)]
-fn restore_window(window: &Window) {
-    use raw_window_handle::RawWindowHandle;
-
-    const SW_RESTORE: i32 = 9;
-    const WM_SIZE: u32 = 0x0005;
-
-    #[repr(C)]
-    struct ClientRect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
-        fn GetClientRect(hwnd: *mut std::ffi::c_void, rect: *mut ClientRect) -> i32;
-        fn PostMessageW(
-            hwnd: *mut std::ffi::c_void,
-            message: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> i32;
-    }
-
-    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(win32) = handle.as_raw()
-    {
-        let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
-        unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
-            let mut rect = ClientRect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(hwnd, &mut rect) != 0 {
-                let width = (rect.right - rect.left).max(1);
-                let height = (rect.bottom - rect.top).max(1);
-                let lparam = ((height as isize) << 16) | (width as isize & 0xFFFF);
-                // GPUI ignores the resize produced while the window is being
-                // restored from the click handler, so ask for one more pass
-                // after the current event has been processed.
-                PostMessageW(hwnd, WM_SIZE, 0, lparam);
+fn self_tile_drag_handler(
+    id: SoundId,
+    page_position: usize,
+    page_ids: Vec<SoundId>,
+    tile_w: f32,
+    tile_h: f32,
+    columns: usize,
+) -> impl Fn(&mut SoundboardApp, &mut Drag, &mut Tx) + 'static {
+    move |s: &mut SoundboardApp, d: &mut Drag, _| {
+        match d.phase {
+            Phase::Down => {
+                // The handle sits at the pad's top-right corner; the press
+                // point inside the pad anchors the travel math below.
+                let start_local = (tile_w - 40.0 + d.start_x, 12.0 + d.start_y);
+                s.tile_drag = Some(super::TileDragState {
+                    dragged: id,
+                    target: Some(id),
+                    local: start_local,
+                    start_local,
+                    window: s.last_pointer_window,
+                    start_window: s.last_pointer_window,
+                });
+            }
+            Phase::Move => {
+                let Some(drag) = &mut s.tile_drag else {
+                    return;
+                };
+                if drag.dragged != id {
+                    return;
+                }
+                let pointer = (drag.start_local.0 + d.dx, drag.start_local.1 + d.dy);
+                drag.local = pointer;
+                drag.window = (drag.start_window.0 + d.dx, drag.start_window.1 + d.dy);
+                let cols = columns.max(1);
+                let dcol = (pointer.0 / tile_w.max(1.0)).floor() as i32;
+                let drow = (pointer.1 / tile_h.max(1.0)).floor() as i32;
+                let start_col = (page_position % cols) as i32;
+                let start_row = (page_position / cols) as i32;
+                let target_col = (start_col + dcol).clamp(0, cols as i32 - 1);
+                let target_row = start_row + drow;
+                let position = target_row * cols as i32 + target_col;
+                let position = position.clamp(0, page_ids.len().saturating_sub(1) as i32);
+                drag.target = page_ids.get(position as usize).copied();
+            }
+            Phase::Up => {
+                if let Some(drag) = s.tile_drag.take()
+                    && drag.dragged == id
+                    && let Some(target) = drag.target
+                    && target != id
+                {
+                    s.move_sound(id, target);
+                }
             }
         }
     }
 }
 
-#[cfg(not(windows))]
-fn restore_window(_: &Window) {}
-
-#[derive(Clone)]
-struct TileDrag {
-    id: SoundId,
-}
-
-struct SoundDragPreview {
-    title: SharedString,
-}
-
-impl Render for SoundDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let p = palette();
-        h_flex()
-            .w_56()
-            .gap_2()
-            .items_center()
-            .px_3()
-            .py_2()
-            .rounded(px(10.0))
-            .bg(p.console_hi)
-            .border_1()
-            .border_color(p.blue)
-            .shadow_md()
-            .child(
-                Icon::new(AppIcon::GripVertical)
-                    .size_4()
-                    .text_color(p.cream_muted),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(DISPLAY_FONT)
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.cream)
-                    .child(self.title.clone()),
-            )
+fn waveform_shape(peaks: &[f32], mode: WaveformMode, w: f32, h: f32) -> Shape {
+    let count = peaks.len();
+    if count == 0 || w <= 0.0 || h <= 0.0 {
+        return Shape::new();
     }
-}
-
-/// Peak envelope for the `start_fraction..end_fraction` slice of the clip.
-fn peak_bars(samples: &[f32], bars: usize, start_fraction: f32, end_fraction: f32) -> Vec<f32> {
-    let frames = samples.len() / 2;
-    if frames == 0 || bars == 0 {
-        return Vec::new();
+    let mid = h / 2.0;
+    let bar_w = (w / count as f32 * 0.55).max(1.2);
+    let mut shape = Shape::new();
+    for (i, peak) in peaks.iter().enumerate() {
+        let filled = match mode {
+            WaveformMode::Hover { ratio } => waveform_bar_filled(i, count, ratio),
+            WaveformMode::Playing { progress } => waveform_bar_filled(i, count, progress),
+            WaveformMode::Idle => false,
+        };
+        let color = match mode {
+            WaveformMode::Hover { .. } => {
+                if filled {
+                    p().blue
+                } else {
+                    p().cream_muted.alpha(0.45)
+                }
+            }
+            WaveformMode::Playing { .. } => {
+                if filled {
+                    p().signal
+                } else {
+                    p().cream_muted.alpha(0.28)
+                }
+            }
+            WaveformMode::Idle => p().cream_muted.alpha(0.45),
+        };
+        let amp = ((0.2 + peak.clamp(0.0, 1.0) * 1.4) / 1.6 * h * 0.5).max(1.0);
+        let x = (i as f32 + 0.5) * w / count as f32;
+        shape = shape.line([x, mid - amp], [x, mid + amp], bar_w, LineCap::Round, color);
     }
-    let from = (start_fraction.clamp(0.0, 1.0) * frames as f32).floor() as usize;
-    let to = (end_fraction.clamp(0.0, 1.0) * frames as f32)
-        .ceil()
-        .max(from as f32 + 1.0)
-        .min(frames as f32) as usize;
-    if to <= from {
-        return Vec::new();
+    if let WaveformMode::Hover { ratio } = mode {
+        let x = ratio * w;
+        shape = shape.line(
+            [x, 2.0],
+            [x, h - 2.0],
+            2.0,
+            LineCap::Round,
+            p().cream.alpha(0.9),
+        );
     }
-    let span = to - from;
-    let mut peaks = Vec::with_capacity(bars);
-    for bar in 0..bars {
-        let start = from + bar * span / bars;
-        let end = (from + (bar + 1) * span / bars).max(start + 1).min(to);
-        let stride = ((end - start) / 64).max(1);
-        let mut peak = 0.0f32;
-        for frame in (start..end).step_by(stride) {
-            peak = peak
-                .max(samples[frame * 2].abs())
-                .max(samples[frame * 2 + 1].abs());
-        }
-        peaks.push(peak.sqrt().clamp(0.0, 1.0));
-    }
-    peaks
+    shape
 }
 
-fn section_label(label: &'static str, color: Hsla) -> impl IntoElement {
-    div()
-        .font_family(MONO_FONT)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(label)
-}
-
-fn field_label(label: &'static str, color: Hsla) -> impl IntoElement {
-    div()
-        .font_family(MONO_FONT)
-        .text_xs()
-        .text_color(color)
-        .child(label)
-}
-
-/// The title block at the top of a settings category: a heading, a line of
-/// context and an optional action on the right.
-fn settings_heading(
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    subtitle_color: Hsla,
-    action: Option<AnyElement>,
-) -> AnyElement {
-    let p = palette();
-    h_flex()
-        .justify_between()
-        .items_start()
-        .gap_3()
+fn render_speed_panel(_s: &SoundboardApp, k: &Kit, sound: &Sound) -> El {
+    let id = sound.id;
+    let changed = (sound.playback_speed - 1.0).abs() > f32::EPSILON;
+    col()
+        .key("speed-panel")
         .w_full()
+        .gap(8.0)
+        .pt(4.0)
         .child(
-            v_flex()
-                .min_w_0()
-                .gap_1()
+            row()
+                .key("speed-header")
+                .w_full()
+                .justify_between()
+                .child(field_label("PAD SPEED"))
                 .child(
-                    div()
-                        .truncate()
-                        .font_family(DISPLAY_FONT)
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.ink)
-                        .child(title.into()),
-                )
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .line_height(relative(1.3))
-                        .text_color(subtitle_color)
-                        .child(subtitle.into()),
+                    text(format_playback_speed(sound.playback_speed))
+                        .key("speed-value")
+                        .font(type_::MONO_SMALL)
+                        .color(if changed { p().amber } else { p().cream }),
                 ),
         )
-        .child(match action {
-            Some(action) => action,
-            None => div().into_any_element(),
+        .child(
+            row().key("speed-slider-row").w_full().items_center().child(
+                Slider::new(
+                    format!("speed-{id}"),
+                    super::speed_slider_position(sound.playback_speed),
+                )
+                .range(0.0..=48.0)
+                .step(2.0)
+                .control_size(ControlSize::Small)
+                .label("Pad playback speed")
+                .hide_label()
+                .fill()
+                .value_text(format_playback_speed(sound.playback_speed))
+                .on_change(move |s: &mut SoundboardApp, v, done| {
+                    let speed = super::speed_from_position(v);
+                    s.apply_sound_speed(id, speed);
+                    if done {
+                        s.save_state();
+                    }
+                })
+                .build(k)
+                .grow(1.0),
+            ),
+        )
+        .child({
+            const PRESETS: [f32; 4] = [0.5, 1.0, 1.5, 2.0];
+            const LABELS: [&str; 4] = ["0.5×", "1×", "1.5×", "2×"];
+            let selected = PRESETS
+                .iter()
+                .position(|preset| (preset - sound.playback_speed).abs() < 0.01);
+            SegmentedControl::new(&LABELS, selected)
+                .label("Pad speed presets")
+                .on_pick(move |s: &mut SoundboardApp, i: usize, _: &mut Tx| {
+                    s.apply_sound_speed(id, PRESETS[i]);
+                    s.save_state();
+                })
+                .build(k)
+                .key("speed-presets")
         })
-        .into_any_element()
+        .child(
+            row()
+                .key("speed-footer")
+                .w_full()
+                .justify_between()
+                .child(
+                    text("0.25×")
+                        .key("speed-min")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                )
+                .child(
+                    text("2×")
+                        .key("speed-max")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                ),
+        )
 }
 
-fn settings_placeholder(message: impl Into<SharedString>, color: Hsla) -> AnyElement {
-    div()
+fn render_tile_controls(
+    s: &SoundboardApp,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    sound: &Sound,
+    renaming: bool,
+) -> El {
+    let id = sound.id;
+    let boosted = sound.volume > 1.0;
+    let mut row_el = row().key("tile-controls").w_full().gap(8.0).items_center();
+
+    // Volume cluster: icon, slider, percent (or its inline editor).
+    let vol_icon = if sound.volume <= 0.0 {
+        &theme::icons::VOLUME_X
+    } else {
+        &theme::icons::VOLUME
+    };
+    row_el = row_el.child(ic_el(vol_icon, 14.0, p().cream_muted));
+    row_el = row_el.child(
+        el().key("volume-slider-wrap")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .px(4.0)
+            .child(
+                Slider::new(format!("volume-{id}"), sound.volume * 100.0)
+                    .range(0.0..=200.0)
+                    .step(1.0)
+                    .control_size(ControlSize::Small)
+                    .label("Pad volume")
+                    .hide_label()
+                    .fill()
+                    .value_text(format_percent(sound.volume))
+                    .on_change(move |s: &mut SoundboardApp, v, done| {
+                        s.apply_sound_volume_value(id, v / 100.0);
+                        if done {
+                            s.save_state();
+                        }
+                    })
+                    .build(k),
+            ),
+    );
+    if s.volume_target == Some(id) {
+        row_el = row_el.child(
+            TextInput::new(&s.volume_edit)
+                .placeholder("Volume %")
+                .label("Volume percent")
+                .width(Some(64.0))
+                .on_edit(|s: &mut SoundboardApp| &mut s.volume_edit)
+                .on_submit(|s: &mut SoundboardApp, _: &mut Tx| s.commit_volume_edit())
+                .on_blur(|s: &mut SoundboardApp, _: &mut Tx| s.blur_volume_edit())
+                .build(k)
+                .key(format!("volume-input-{id}")),
+        );
+    } else {
+        row_el = row_el.child(
+            el().key("volume-percent")
+                .role("button")
+                .label("Set pad volume")
+                .focusable(true)
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover(p().cream.alpha(0.06))
+                .cursor(Cursor::Pointer)
+                .help("Click to type a value")
+                .on_press(move |s: &mut SoundboardApp, tx: &mut Tx| {
+                    s.begin_volume_edit(id);
+                    tx.focus_when_shown(format!("volume-input-{id}"), false);
+                })
+                .child(
+                    text(format_percent(sound.volume))
+                        .key("volume-text")
+                        .font(type_::MONO_SMALL)
+                        .color(if boosted { p().amber } else { p().cream_muted }),
+                ),
+        );
+    }
+
+    if !renaming {
+        let speed_changed = (sound.playback_speed - 1.0).abs() > f32::EPSILON;
+        row_el = row_el.child(
+            Button::new(format_playback_speed(sound.playback_speed))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .pressed(speed_changed)
+                .help(format!(
+                    "Pad speed · {}",
+                    format_playback_speed(sound.playback_speed)
+                ))
+                .on_press(move |s: &mut SoundboardApp, _: &mut Tx| s.toggle_speed_panel(id))
+                .build(k)
+                .key("speed-button"),
+        );
+        let eq_active = sound.eq_is_active();
+        let eq_open = s.eq_panel == Some(id);
+        let eq_button = Button::new("EQ")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .pressed(eq_active)
+            .help(if eq_active {
+                "Pad EQ · shaping the sound"
+            } else {
+                "Pad EQ"
+            })
+            .on_press(move |s: &mut SoundboardApp, _: &mut Tx| s.toggle_eq_panel(id))
+            .build(k)
+            .key(format!("eq-button-{id}"));
+        // The EQ opens in a popup anchored to this pad's own EQ button,
+        // above it and end-aligned, so editing never reshapes the grid.
+        // The panel content is only built for the open pad (its spectrum
+        // FFT is not free), and outside presses / Escape close it through
+        // `on_close` plus the app's own panel handling.
+        let mut eq_popover = Popover::new(format!("eq-{id}"))
+            .trigger(eq_button)
+            .label("Pad EQ")
+            .open(eq_open)
+            .placement(Placement::TopEnd)
+            .arrow(true)
+            .gutter(8.0)
+            .width(404.0)
+            .padding(14.0)
+            .surface_fill(p().paper_hi)
+            .on_close(|s: &mut SoundboardApp| s.eq_panel = None);
+        if eq_open {
+            eq_popover = eq_popover.child(render_eq_panel(s, k, sound));
+        }
+        row_el = row_el.child(eq_popover.build(k, layer));
+    }
+
+    if renaming {
+        row_el = row_el
+            .child(ghost_icon_button(
+                k,
+                &ic::CHECK,
+                "Save name",
+                true,
+                |s, _| {
+                    s.commit_rename();
+                },
+            ))
+            .child(ghost_icon_button(
+                k,
+                &ic::CLOSE,
+                "Cancel rename",
+                true,
+                |s, _| {
+                    s.cancel_rename();
+                },
+            ));
+    } else {
+        let playing = s.is_sound_playing(id);
+        row_el = row_el.child(
+            IconButton::new(if playing {
+                &ic::STOP
+            } else {
+                &theme::icons::PLAY
+            })
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .pressed(playing)
+            .side(24.0)
+            .label(if playing { "Stop pad" } else { "Play pad" })
+            .on_press(move |s: &mut SoundboardApp, _: &mut Tx| s.activate_sound(id))
+            .build(k)
+            .key("play-toggle"),
+        );
+    }
+
+    row_el
+}
+
+fn trim_icon_button(
+    k: &Kit,
+    icon: &'static rune::Icon,
+    label: &str,
+    enabled: bool,
+    pressed: bool,
+    on_press: impl Fn(&mut SoundboardApp, &mut Tx) + 'static,
+) -> El {
+    IconButton::new(icon)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .side(28.0)
+        .pressed(pressed)
+        .disabled(!enabled)
+        .label(label.to_string())
+        .help(label.to_string())
+        .on_press(on_press)
+        .build(k)
+        .key(format!("trim-btn-{label}"))
+}
+
+fn render_trim_editor(s: &SoundboardApp, k: &Kit) -> El {
+    let Some(id) = s.trim_target else {
+        return el().key("trim-empty");
+    };
+    let Some(sound) = s.sounds.iter().find(|sound| sound.id == id) else {
+        return el().key("trim-empty");
+    };
+    let duration = sound.full_duration();
+    let start_s = duration * s.trim_start_pct / 100.0;
+    let end_s = duration * s.trim_end_pct / 100.0;
+    let selected_s = (end_s - start_s).max(0.0);
+    let span = s.trim_view_span_pct();
+    let zoomed = span < 100.0 - 0.25;
+    let cursor_s = duration * s.trim_cursor_pct / 100.0;
+    let show_cursor = !s.trim_preview_active && (s.trim_cursor_pct - s.trim_start_pct).abs() > 0.05
+        || s.trim_preview_active
+        || matches!(s.trim_drag, Some(TrimDrag::Cursor));
+
+    let source_peaks: &[f32] = sound
+        .source
+        .as_ref()
+        .map(|source| source.waveform.as_ref())
+        .unwrap_or(&[]);
+    let peaks = peak_bars(
+        source_peaks,
+        260,
+        s.trim_view_start_pct / 100.0,
+        s.trim_view_end_pct / 100.0,
+    );
+    let view_start = s.trim_view_start_pct;
+    let view_end = s.trim_view_end_pct;
+    let sel_start = s.trim_start_pct;
+    let sel_end = s.trim_end_pct;
+    let cursor_pct = s.trim_cursor_pct;
+    let trim_width = s.trim_width.clone();
+    let panning = s.trim_pan.is_some();
+
+    let waveform = canvas_with(move |[w, h], _scale| {
+        trim_width.set(w);
+        trim_shape(
+            &peaks, w, h, view_start, view_end, sel_start, sel_end, cursor_pct,
+        )
+    })
+    .key("trim-waveform")
+    .w_full()
+    .min_w(0.0)
+    .h(64.0)
+    .radius(6.0)
+    .fill(p().console)
+    .border(1.0, p().line_strong)
+    .clip_rounded(6.0)
+    .cursor(if panning {
+        Cursor::Grabbing
+    } else {
+        Cursor::ResizeEw
+    })
+    .on_drag(move |s: &mut SoundboardApp, d: &mut Drag, tx| {
+        let usable = (d.w - 12.0).max(1.0);
+        let fraction = ((d.x - 6.0) / usable).clamp(0.0, 1.0);
+        let pct = super::trim_fraction_to_pct(fraction, s.trim_view_start_pct, s.trim_view_end_pct);
+        let span = s.trim_view_span_pct();
+        let snap_pct = 12.0 / usable * span;
+        match tx.button() {
+            PointerButton::Middle => match d.phase {
+                Phase::Down => s.begin_trim_pan(d.x),
+                Phase::Move => s.update_trim_pan(d.x, usable),
+                Phase::Up => s.end_trim_pan(),
+            },
+            _ => match d.phase {
+                Phase::Down => {
+                    let to_x = |pct: f32| {
+                        6.0 + super::trim_pct_to_fraction(
+                            pct,
+                            s.trim_view_start_pct,
+                            s.trim_view_end_pct,
+                        ) * usable
+                    };
+                    let start_x = to_x(s.trim_start_pct);
+                    let end_x = to_x(s.trim_end_pct);
+                    let cursor_x = to_x(s.trim_cursor_pct);
+                    let cursor_dist = (d.x - cursor_x).abs();
+                    let in_cursor_zone = cursor_dist <= 14.0
+                        && (cursor_dist < (d.x - start_x).abs().min((d.x - end_x).abs())
+                            || d.y < 18.0);
+                    let kind = if in_cursor_zone {
+                        TrimDrag::Cursor
+                    } else if (d.x - start_x).abs() <= 14.0 {
+                        TrimDrag::Start
+                    } else if (d.x - end_x).abs() <= 14.0 {
+                        TrimDrag::End
+                    } else if pct > s.trim_start_pct && pct < s.trim_end_pct {
+                        TrimDrag::Window {
+                            grab: pct - s.trim_start_pct,
+                            click_pct: Some(pct),
+                            click_slop_pct: 3.0 / usable * span,
+                        }
+                    } else {
+                        TrimDrag::Cursor
+                    };
+                    s.begin_trim_drag(kind, pct, snap_pct);
+                }
+                Phase::Move => s.update_trim_drag(pct, snap_pct),
+                Phase::Up => s.end_trim_drag(),
+            },
+        }
+    })
+    .on_wheel(move |s: &mut SoundboardApp, ev, _| {
+        let usable = s.trim_width.get().max(1.0);
+        let fraction = ((ev.x - 6.0) / usable).clamp(0.0, 1.0);
+        let pct = super::trim_fraction_to_pct(fraction, s.trim_view_start_pct, s.trim_view_end_pct);
+        if ev.mods.ctrl || ev.mods.cmd {
+            let factor = if ev.dy < 0.0 { 0.75 } else { 1.0 / 0.75 };
+            s.zoom_trim_view(pct, factor);
+        } else {
+            let ticks = ev.ticks.unwrap_or((ev.dx + ev.dy) / 40.0) + ev.ticks_x.unwrap_or(0.0);
+            let span = s.trim_view_span_pct();
+            s.pan_trim_view(ticks * span * 0.08);
+        }
+        true
+    });
+    let mut footer = row()
+        .key("trim-footer")
         .w_full()
-        .text_sm()
-        .line_height(relative(1.4))
-        .text_color(color)
-        .child(message.into())
-        .into_any_element()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            text("CLICK TO PLACE THE CURSOR · DRAG HANDLES OR SELECTION · MIDDLE-DRAG TO PAN · CTRL+SCROLL TO ZOOM")
+                .key("trim-hint")
+                .font(type_::MONO_SMALL)
+                .color(p().ink_muted)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if zoomed {
+        footer = footer.child(
+            text(format!(
+                "VIEW {} – {}",
+                format_time_precise(duration * s.trim_view_start_pct / 100.0),
+                format_time_precise(duration * s.trim_view_end_pct / 100.0)
+            ))
+            .key("trim-view-label")
+            .font(type_::MONO_SMALL)
+            .color(p().ink_muted),
+        );
+    }
+    if show_cursor {
+        footer = footer.child(
+            text(format!("CURSOR {}", format_time_precise(cursor_s)))
+                .key("trim-cursor-label")
+                .font(type_::MONO_SMALL)
+                .color(p().amber),
+        );
+    }
+    let center_pct = (s.trim_view_start_pct + s.trim_view_end_pct) * 0.5;
+    let sel_span = s.trim_end_pct - s.trim_start_pct;
+    footer = footer.child(
+        row()
+            .key("trim-zoom-buttons")
+            .gap(4.0)
+            .items_center()
+            .child(trim_icon_button(
+                k,
+                &theme::icons::ZOOM_OUT,
+                "Zoom the trim waveform out",
+                span < 99.75,
+                false,
+                move |s, _| s.zoom_trim_view(center_pct, 1.5),
+            ))
+            .child(trim_icon_button(
+                k,
+                &theme::icons::ZOOM_IN,
+                "Zoom the trim waveform in",
+                span > MIN_TRIM_VIEW_SPAN_PCT + f32::EPSILON,
+                false,
+                move |s, _| s.zoom_trim_view(center_pct, 0.65),
+            ))
+            .child(trim_icon_button(
+                k,
+                &theme::icons::SCAN,
+                "Show the whole clip",
+                zoomed,
+                false,
+                |s, _| s.fit_trim_view_to_clip(),
+            ))
+            .child(trim_icon_button(
+                k,
+                &theme::icons::SCAN_SEARCH,
+                "Zoom onto the valid portion",
+                sel_span < 100.0 - MIN_TRIM_VIEW_SPAN_PCT,
+                false,
+                |s, _| s.fit_trim_view_to_selection(),
+            ))
+            .child(trim_icon_button(
+                k,
+                &theme::icons::MAGNET,
+                if s.trim_cursor_lock {
+                    "Unlock cursor snap"
+                } else {
+                    "Lock cursor snap"
+                },
+                true,
+                s.trim_cursor_lock,
+                |s, _| s.toggle_trim_cursor_lock(),
+            )),
+    );
+
+    let previewing = s.trim_preview_active;
+    col()
+        .key("trim-editor-wrap")
+        .w_full()
+        .shrink()
+        .min_w(0.0)
+        .px(24.0)
+        .pt(12.0)
+        .child(
+            row()
+                .key("trim-editor")
+                .w_full()
+                .shrink()
+                .min_w(0.0)
+                .padding(12.0)
+                .gap(12.0)
+                .items_center()
+                .radius(12.0)
+                .fill(p().paper_hi)
+                .child(ic_el(&theme::icons::SCISSORS, 16.0, p().blue))
+                .child(
+                    col()
+                        .key("trim-main")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .key("trim-header")
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(12.0)
+                                .child(
+                                    col()
+                                        .key("trim-title-stack")
+                                        .gap(2.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .child(field_label("TRIM"))
+                                        .child(
+                                            text(format!("Trim “{}”", sound.title))
+                                                .key("trim-title")
+                                                .font(type_::TITLE)
+                                                .color(p().ink)
+                                                .truncate()
+                                                .shrink()
+                                                .min_w(0.0),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .key("trim-header-actions")
+                                        .gap(12.0)
+                                        .items_center()
+                                        .child(
+                                            Button::new(if previewing {
+                                                "Stop"
+                                            } else {
+                                                "Audition"
+                                            })
+                                            .variant(ButtonVariant::Ghost)
+                                            .control_size(ControlSize::Small)
+                                            .icon(if previewing {
+                                                &ic::STOP
+                                            } else {
+                                                &theme::icons::PLAY
+                                            })
+                                            .help(if previewing {
+                                                "Stop the audition"
+                                            } else {
+                                                "Play from the cursor to the end of the selection"
+                                            })
+                                            .on_press(|s: &mut SoundboardApp, _: &mut Tx| {
+                                                s.toggle_trim_preview()
+                                            })
+                                            .build(k)
+                                            .key("trim-audition"),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{} → {} · {}",
+                                                format_time_precise(start_s),
+                                                format_time_precise(end_s),
+                                                format_time_precise(selected_s)
+                                            ))
+                                            .key("trim-readout")
+                                            .font(type_::MONO_SMALL)
+                                            .color(p().ink_muted)
+                                            .truncate()
+                                            .shrink()
+                                            .min_w(0.0),
+                                        ),
+                                ),
+                        )
+                        .child(waveform)
+                        .child(footer),
+                )
+                .child(
+                    col()
+                        .key("trim-side-actions")
+                        .gap(8.0)
+                        .child(small_button(k, "Cancel", false, true, |s, _| {
+                            s.cancel_trim();
+                        }))
+                        .child(small_button(k, "Apply", true, true, |s, _| s.apply_trim())),
+                ),
+        )
 }
 
-/// A line of release notes, after the light markdown GitHub lets authors use.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ReleaseNote {
+#[allow(clippy::too_many_arguments)]
+fn trim_shape(
+    peaks: &[f32],
+    w: f32,
+    h: f32,
+    view_start: f32,
+    view_end: f32,
+    sel_start: f32,
+    sel_end: f32,
+    cursor_pct: f32,
+) -> Shape {
+    if w <= 0.0 || h <= 0.0 {
+        return Shape::new();
+    }
+    let usable = (w - 12.0).max(1.0);
+    let to_x = |pct: f32| 6.0 + super::trim_pct_to_fraction(pct, view_start, view_end) * usable;
+    let in_view = |pct: f32| pct >= view_start && pct <= view_end;
+    let mid = h / 2.0;
+    let mut shape = Shape::new();
+
+    if in_view(sel_start) || in_view(sel_end) {
+        let x0 = to_x(sel_start.max(view_start));
+        let x1 = to_x(sel_end.min(view_end));
+        shape = shape.fill(
+            vec![[x0, 0.0], [x1, 0.0], [x1, h], [x0, h]],
+            p().blue.alpha(0.10),
+        );
+    }
+
+    let count = peaks.len();
+    if count > 0 {
+        for (i, peak) in peaks.iter().enumerate() {
+            let pct = view_start + (i as f32 + 0.5) / count as f32 * (view_end - view_start);
+            let inside = pct >= sel_start && pct <= sel_end;
+            let x = 6.0 + (i as f32 + 0.5) / count as f32 * usable;
+            let amp = (peak.clamp(0.0, 1.0).sqrt() * h * 0.38).max(1.0);
+            shape = shape.line(
+                [x, mid - amp],
+                [x, mid + amp],
+                1.7,
+                LineCap::Round,
+                if inside {
+                    p().blue
+                } else {
+                    p().ink_muted.alpha(0.45)
+                },
+            );
+        }
+    }
+
+    for handle_pct in [sel_start, sel_end] {
+        if !in_view(handle_pct) {
+            continue;
+        }
+        let x = to_x(handle_pct);
+        shape = shape.line([x, 0.0], [x, h], 1.5, LineCap::Butt, p().blue.alpha(0.5));
+        let cap = [
+            [x - 5.0, mid - 12.0],
+            [x + 5.0, mid - 12.0],
+            [x + 5.0, mid + 12.0],
+            [x - 5.0, mid + 12.0],
+        ];
+        shape = shape.fill(cap, p().cream);
+        let border_path = rect_path(cap);
+        shape = shape.stroke_path(&border_path, 1.5, LineCap::Butt, p().blue);
+        for offset in [-4.0, 0.0, 4.0] {
+            shape = shape.line(
+                [x + offset * 0.5, mid - 5.0],
+                [x + offset * 0.5, mid + 5.0],
+                1.5,
+                LineCap::Round,
+                p().blue,
+            );
+        }
+    }
+
+    if in_view(cursor_pct) {
+        let x = to_x(cursor_pct);
+        shape = shape.line([x, 2.0], [x, h - 4.0], 2.0, LineCap::Round, p().amber);
+        let knob = circle_path(x, 7.0, 5.0);
+        shape = shape.fill_path(&knob, p().amber);
+        shape = shape.stroke_path(&knob, 1.5, LineCap::Butt, p().console);
+    }
+    shape
+}
+
+fn rect_path(corners: [[f32; 2]; 4]) -> rune::Path {
+    let mut path = rune::Path::new();
+    for (i, point) in corners.iter().enumerate() {
+        path = if i == 0 {
+            path.move_to(*point)
+        } else {
+            path.line_to(*point)
+        };
+    }
+    path.close()
+}
+
+fn circle_path(cx: f32, cy: f32, r: f32) -> rune::Path {
+    let steps = 24;
+    let mut path = rune::Path::new();
+    for i in 0..steps {
+        let angle = i as f32 * std::f32::consts::TAU / steps as f32;
+        let point = [cx + angle.cos() * r, cy + angle.sin() * r];
+        path = if i == 0 {
+            path.move_to(point)
+        } else {
+            path.line_to(point)
+        };
+    }
+    path.close()
+}
+
+/// Peaks of the visible slice of `samples` (interleaved stereo): `bars`
+/// stride-sampled maxima, square-root compressed to 0..1.
+fn peak_bars(samples: &[f32], bars: usize, start_fraction: f32, end_fraction: f32) -> Vec<f32> {
+    let frames = samples.len() / 2;
+    if bars == 0 || frames == 0 {
+        return Vec::new();
+    }
+    let start = (start_fraction.clamp(0.0, 1.0) * frames as f32).floor() as usize;
+    let end = (end_fraction.clamp(0.0, 1.0) * frames as f32).ceil() as usize;
+    let start = start.min(frames);
+    let end = end.clamp(start, frames);
+    let span = end - start;
+    if span == 0 {
+        return Vec::new();
+    }
+    let stride = (span / 64).max(1);
+    let mut out = Vec::with_capacity(bars);
+    for i in 0..bars {
+        let slice_start = start + i * span / bars;
+        let slice_end = (start + (i + 1) * span / bars)
+            .max(slice_start + 1)
+            .min(end);
+        let mut peak = 0.0f32;
+        let mut frame = slice_start;
+        while frame < slice_end {
+            let left = samples[frame * 2].abs();
+            let right = samples[frame * 2 + 1].abs();
+            peak = peak.max(left).max(right);
+            frame += stride.max(1);
+        }
+        out.push(peak.clamp(0.0, 1.0).sqrt());
+    }
+    out
+}
+
+fn fit_peaks(peaks: &[f32], bars: usize) -> Vec<f32> {
+    if bars == 0 || peaks.is_empty() {
+        return Vec::new();
+    }
+    if peaks.len() <= bars {
+        return peaks.to_vec();
+    }
+    let mut out = Vec::with_capacity(bars);
+    for i in 0..bars {
+        let start = i * peaks.len() / bars;
+        let end = ((i + 1) * peaks.len() / bars)
+            .max(start + 1)
+            .min(peaks.len());
+        out.push(peaks[start..end].iter().copied().fold(0.0f32, f32::max));
+    }
+    out
+}
+
+fn placeholder_waveform() -> Vec<f32> {
+    (0..28)
+        .map(|i| 0.2 + (i as f32 * 0.7).sin().abs() * 0.5)
+        .collect()
+}
+
+fn waveform_bar_capacity(tile_width: f32) -> usize {
+    // 34pt of tile chrome (padding + border); bars are 1pt with a 4pt gap.
+    (((tile_width - 34.0 + 4.0) / 5.0).floor() as usize).max(1)
+}
+
+const EQ_NODE_REACH: f32 = 18.0;
+
+fn eq_freq_to_x(freq: f32, width: f32) -> f32 {
+    let t = (freq.clamp(40.0, 16_000.0).log10() - 40.0f32.log10())
+        / (16_000.0f32.log10() - 40.0f32.log10());
+    t * width.max(1.0)
+}
+
+fn eq_x_to_freq(x: f32, width: f32) -> f32 {
+    let t = (x / width.max(1.0)).clamp(0.0, 1.0);
+    10.0f32.powf(40.0f32.log10() + (16_000.0f32.log10() - 40.0f32.log10()) * t)
+}
+
+fn eq_gain_to_y(gain_db: f32, height: f32) -> f32 {
+    let t = (gain_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB) - EQ_MIN_GAIN_DB)
+        / (EQ_MAX_GAIN_DB - EQ_MIN_GAIN_DB);
+    (1.0 - t) * height.max(1.0)
+}
+
+fn eq_y_to_gain(y: f32, height: f32) -> f32 {
+    EQ_MAX_GAIN_DB - (EQ_MAX_GAIN_DB - EQ_MIN_GAIN_DB) * (y / height.max(1.0)).clamp(0.0, 1.0)
+}
+
+fn eq_node_at(bands: &[EqBand], x: f32, width: f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, band) in bands.iter().enumerate() {
+        let dist = (eq_freq_to_x(band.freq, width) - x).abs();
+        if dist <= EQ_NODE_REACH && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((i, dist));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn eq_response_db(bands: &[EqBand], freq: f32) -> f32 {
+    let mut total = 0.0;
+    for band in bands.iter().filter(|band| band.is_active()) {
+        total += peaking_response_db(band, freq, 48_000.0);
+    }
+    total.clamp(-18.0, 18.0)
+}
+
+fn peaking_response_db(band: &EqBand, freq: f32, sample_rate: f32) -> f32 {
+    let a = 10.0f32.powf(band.gain_db / 40.0);
+    let omega = 2.0 * std::f32::consts::PI * band.freq / sample_rate;
+    let alpha = (omega.sin()) / (2.0 * band.q);
+    let cos = omega.cos();
+    let (b0, b1, b2) = (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a);
+    let (a0, a1, a2) = (1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a);
+    let w = 2.0 * std::f32::consts::PI * freq / sample_rate;
+    let (cos_w, sin_w) = (w.cos(), w.sin());
+    let num_re = b0 + b1 * cos_w + b2 * (2.0 * cos_w * cos_w - 1.0);
+    let num_im = -b1 * sin_w - b2 * 2.0 * sin_w * cos_w;
+    let den_re = a0 + a1 * cos_w + a2 * (2.0 * cos_w * cos_w - 1.0);
+    let den_im = -a1 * sin_w - a2 * 2.0 * sin_w * cos_w;
+    let num_mag2 = num_re * num_re + num_im * num_im;
+    let den_mag2 = den_re * den_re + den_im * den_im;
+    (10.0 * (num_mag2 / den_mag2).log10()).max(-60.0)
+}
+
+const SPECTRUM_SIZE: usize = 2048;
+const SPECTRUM_FLOOR_DB: f32 = -54.0;
+
+fn spectrum_magnitudes(samples: &[f32]) -> Vec<f32> {
+    let n = samples.len();
+    if n == 0 || !n.is_power_of_two() {
+        return Vec::new();
+    }
+    let mut real: Vec<f32> = samples.to_vec();
+    let mut imag = vec![0.0f32; n];
+    for (i, sample) in real.iter_mut().enumerate() {
+        let window = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos();
+        *sample *= window;
+    }
+    fft_in_place(&mut real, &mut imag);
+    let scale = n as f32 / 4.0;
+    (0..n / 2)
+        .map(|i| {
+            let magnitude = (real[i] * real[i] + imag[i] * imag[i]).sqrt() / scale;
+            20.0 * magnitude.max(1e-6).log10()
+        })
+        .collect()
+}
+
+fn fft_in_place(real: &mut [f32], imag: &mut [f32]) {
+    let n = real.len();
+    debug_assert!(n.is_power_of_two() && imag.len() == n);
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            real.swap(i, j);
+            imag.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = -2.0 * std::f32::consts::PI / len as f32;
+        let (wlen_re, wlen_im) = (angle.cos(), angle.sin());
+        for i in (0..n).step_by(len) {
+            let (mut w_re, mut w_im) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let u_re = real[i + k];
+                let u_im = imag[i + k];
+                let v_re = real[i + k + len / 2] * w_re - imag[i + k + len / 2] * w_im;
+                let v_im = real[i + k + len / 2] * w_im + imag[i + k + len / 2] * w_re;
+                real[i + k] = u_re + v_re;
+                imag[i + k] = u_im + v_im;
+                real[i + k + len / 2] = u_re - v_re;
+                imag[i + k + len / 2] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+        }
+        len *= 2;
+    }
+}
+
+fn render_eq_panel(s: &SoundboardApp, k: &Kit, sound: &Sound) -> El {
+    let _ = k;
+    let id = sound.id;
+    let bands = sound.eq;
+    let dragging_this = s.eq_drag.is_some_and(|drag| drag.sound_id == id);
+    let focused = if dragging_this {
+        s.eq_drag.map(|drag| drag.band)
+    } else {
+        s.eq_hover
+    }
+    .unwrap_or(2);
+    let focused_band = bands.get(focused).copied().unwrap_or(bands[2]);
+    let (magnitudes, spectrum_rate) = match s
+        .audio
+        .spectrum_capture(id)
+        .filter(|(samples, _)| samples.len() >= SPECTRUM_SIZE)
+    {
+        Some((samples, rate)) => (
+            Some(spectrum_magnitudes(
+                &samples[..SPECTRUM_SIZE.min(samples.len())],
+            )),
+            rate,
+        ),
+        None => (None, 48_000),
+    };
+    let eq_width = s.eq_width.clone();
+    let graph_bands = bands;
+    let graph = canvas_with(move |[w, h], _scale| {
+        eq_width.set(w);
+        eq_graph_shape(
+            &graph_bands,
+            w,
+            h,
+            focused,
+            magnitudes.as_deref(),
+            spectrum_rate,
+        )
+    })
+    .key("eq-graph")
+    .w_full()
+    .h(EQ_GRAPH_HEIGHT)
+    .radius(6.0)
+    .fill(p().meter_face)
+    .border(1.0, p().console_line)
+    .clip_rounded(6.0)
+    .cursor(if dragging_this {
+        Cursor::Grabbing
+    } else {
+        Cursor::Pointer
+    })
+    .on_drag(
+        move |s: &mut SoundboardApp, d: &mut Drag, _| match d.phase {
+            Phase::Down => {
+                let bands_now = s
+                    .sounds
+                    .iter()
+                    .find(|sound| sound.id == id)
+                    .map(|sound| sound.eq);
+                if let Some(bands_now) = bands_now
+                    && let Some(band) = eq_node_at(&bands_now, d.x, d.w)
+                {
+                    s.begin_eq_drag(id, band);
+                }
+            }
+            Phase::Move => {
+                if s.eq_drag.is_some_and(|drag| drag.sound_id == id) {
+                    s.update_sound_eq_drag(eq_x_to_freq(d.x, d.w), eq_y_to_gain(d.y, d.h));
+                }
+            }
+            Phase::Up => {
+                if s.eq_drag.is_some_and(|drag| drag.sound_id == id) {
+                    s.end_eq_drag();
+                }
+            }
+        },
+    )
+    .on_pointer_move_local(move |s: &mut SoundboardApp, ev, _| {
+        if s.eq_drag.is_some() {
+            return;
+        }
+        let bands_now = s
+            .sounds
+            .iter()
+            .find(|sound| sound.id == id)
+            .map(|sound| sound.eq);
+        if let Some(bands_now) = bands_now {
+            s.set_eq_hover(eq_node_at(&bands_now, ev.x, ev.w));
+        }
+    })
+    .on_wheel(move |s: &mut SoundboardApp, ev, _| {
+        let width = s.eq_width.get().max(1.0);
+        let bands_now = s
+            .sounds
+            .iter()
+            .find(|sound| sound.id == id)
+            .map(|sound| sound.eq);
+        if let Some(bands_now) = bands_now
+            && let Some(band) = eq_node_at(&bands_now, ev.x, width)
+        {
+            let raw = ev.ticks.unwrap_or(ev.dy / 40.0) + ev.ticks_x.unwrap_or(0.0);
+            s.adjust_sound_eq_width(id, band, -raw);
+            return true;
+        }
+        false
+    });
+
+    col()
+        .key("eq-panel")
+        .w_full()
+        .gap(8.0)
+        .pt(4.0)
+        .child(
+            row()
+                .key("eq-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(field_label("PAD EQ"))
+                .child(
+                    row()
+                        .key("eq-header-actions")
+                        .gap(4.0)
+                        .items_center()
+                        .child(ghost_icon_button(
+                            k,
+                            &ic::RESET,
+                            "Reset the equalizer",
+                            true,
+                            move |s, _| {
+                                s.reset_sound_eq(id);
+                            },
+                        ))
+                        .child(ghost_icon_button(
+                            k,
+                            &ic::CLOSE,
+                            "Close the equalizer",
+                            true,
+                            move |s, _| {
+                                s.toggle_eq_panel(id);
+                            },
+                        )),
+                ),
+        )
+        .child(graph)
+        .child(
+            row()
+                .key("eq-footer")
+                .w_full()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "{} · {} · Q {:.1}",
+                        format_eq_frequency(focused_band.freq),
+                        format_eq_gain(focused_band.gain_db),
+                        focused_band.q
+                    ))
+                    .key("eq-readout")
+                    .font(type_::MONO_SMALL)
+                    .color(if focused_band.is_active() {
+                        p().amber
+                    } else {
+                        p().cream_muted
+                    })
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(
+                    text("drag · scroll")
+                        .key("eq-hint")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted.alpha(0.8)),
+                ),
+        )
+}
+
+fn eq_graph_shape(
+    bands: &[EqBand],
+    w: f32,
+    h: f32,
+    focused: usize,
+    magnitudes: Option<&[f32]>,
+    rate: u32,
+) -> Shape {
+    if w <= 0.0 || h <= 0.0 {
+        return Shape::new();
+    }
+    let mut shape = Shape::new();
+    // Live spectrum behind everything.
+    if let Some(magnitudes) = magnitudes
+        && !magnitudes.is_empty()
+    {
+        let bin_hz = rate.max(1) as f32 / SPECTRUM_SIZE as f32;
+        let mut x = 0.0f32;
+        while x < w {
+            let lo = eq_x_to_freq(x, w) / bin_hz;
+            let hi = eq_x_to_freq(x + 4.0, w) / bin_hz;
+            let lo_bin = (lo.floor() as usize).min(magnitudes.len() - 1);
+            let hi_bin = ((hi.ceil() as usize).max(lo_bin + 1)).min(magnitudes.len());
+            let db = magnitudes[lo_bin..hi_bin]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            if db > SPECTRUM_FLOOR_DB + 0.5 {
+                let t = ((db - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB).clamp(0.0, 1.0);
+                let bar_h = t * h;
+                let quad = [[x, h - bar_h], [x + 3.0, h - bar_h], [x + 3.0, h], [x, h]];
+                shape = shape.fill(quad, p().blue.alpha(0.16));
+            }
+            x += 4.0;
+        }
+    }
+    // dB guides.
+    for (gain, alpha) in [(6.0, 0.10), (0.0, 0.30), (-6.0, 0.10)] {
+        let y = eq_gain_to_y(gain, h);
+        shape = shape.line(
+            [0.0, y],
+            [w, y],
+            1.0,
+            LineCap::Butt,
+            p().cream_muted.alpha(alpha),
+        );
+    }
+    for band in bands {
+        let x = eq_freq_to_x(band.freq, w);
+        shape = shape.line(
+            [x, 0.0],
+            [x, h],
+            1.0,
+            LineCap::Butt,
+            p().cream_muted.alpha(0.10),
+        );
+    }
+    // Response curve.
+    let curve: Vec<[f32; 2]> = (0..=(w as usize / 2))
+        .map(|i| {
+            let x = i as f32 * 2.0;
+            let db = eq_response_db(bands, eq_x_to_freq(x, w));
+            [x, eq_gain_to_y(db, h)]
+        })
+        .collect();
+    let active = bands.iter().any(|band| band.is_active());
+    shape = shape.stroke(
+        curve,
+        1.6,
+        if active {
+            p().blue
+        } else {
+            p().cream_muted.alpha(0.6)
+        },
+    );
+    // Nodes.
+    for (i, band) in bands.iter().enumerate() {
+        let x = eq_freq_to_x(band.freq, w);
+        let y = eq_gain_to_y(band.gain_db, h);
+        let is_focused = i == focused;
+        let diameter = if is_focused { 14.0 } else { 10.0 };
+        if is_focused {
+            let halo = circle_path(x, y, (diameter + 8.0) / 2.0);
+            shape = shape.fill_path(&halo, p().blue.alpha(0.18));
+        }
+        let node = circle_path(x, y, diameter / 2.0);
+        let fill = if band.is_active() {
+            p().amber
+        } else {
+            p().cream.alpha(0.85)
+        };
+        shape = shape.fill_path(&node, fill);
+        shape = shape.stroke_path(&node, 1.5, LineCap::Butt, p().meter_face);
+    }
+    shape
+}
+
+fn render_routing(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut inner = col().key("routing-inner").w_full().padding(16.0).gap(12.0);
+    if let Some(error) = &s.audio_error {
+        inner = inner.child(
+            Callout::danger()
+                .description(error.clone())
+                .build(k)
+                .key("audio-error"),
+        );
+    }
+    inner = inner
+        .child(render_routing_plate(s, k, layer))
+        .child(render_meter_card(s));
+
+    // Same floating treatment as the pads pane: a detached card over the
+    // dark canvas, with the routing plate and meter riding inside it.
+    col()
+        .key("routing-pane")
+        .w(ROUTING_W)
+        .h_full()
+        .pl(8.0)
+        .pr(16.0)
+        .pt(8.0)
+        .pb(8.0)
+        .child(
+            col()
+                .key("routing")
+                .w_full()
+                .h_full()
+                .radius(PANE_RADIUS)
+                .fill(p().paper)
+                .shadow(6.0, 10.0, Color::BLACK.alpha(0.4))
+                .clip_rounded(PANE_RADIUS)
+                .child(
+                    col()
+                        .key("routing-scroll")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .scroll(ScrollSpec::default())
+                        .child(inner),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_select(
+    _s: &SoundboardApp,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    key: &'static str,
+    labels: &[String],
+    current_label: Option<String>,
+    placeholder: &'static str,
+    a11y: &'static str,
+    icon: &'static rune::Icon,
+    enabled: bool,
+    picker: &rune_kit::SelectState,
+    access: fn(&mut SoundboardApp) -> &mut rune_kit::SelectState,
+    on_choose: impl Fn(&mut SoundboardApp, &str, &mut Tx) + Clone + 'static,
+) -> El {
+    Select::new(key, labels)
+        .appearance(rune_kit::SelectAppearance::Field)
+        .fill()
+        .icon(icon)
+        .label(a11y)
+        .placeholder(placeholder)
+        .current(current_label.as_deref())
+        .disabled(!enabled)
+        .open_state(picker, access)
+        .on_choose(on_choose)
+        .build(k, layer)
+}
+
+fn choice_label(
+    devices: &[crate::audio::DeviceChoice],
+    selected: &Option<String>,
+) -> Option<String> {
+    let name = selected.as_ref()?;
+    devices
+        .iter()
+        .find(|choice| &choice.name == name)
+        .map(|choice| choice.label())
+}
+
+fn render_routing_plate(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
+    let virtual_out = s.output_is_virtual();
+    let (route_text, route_color, route_hint): (&str, Color, Option<&str>) =
+        if s.output_device.is_none() {
+            (
+                "NO OUTPUT",
+                p().signal,
+                Some("Connect a device and press refresh."),
+            )
+        } else if virtual_out {
+            ("VIRTUAL MICROPHONE", p().green, None)
+        } else {
+            (
+                "DIRECT OUTPUT",
+                p().amber,
+                Some("Choose a virtual cable to send sounds to the microphone."),
+            )
+        };
+
+    let mut output_block = col()
+        .key("output-block")
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .key("output-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(field_label("SOUND OUTPUT"))
+                .child(ghost_icon_button(
+                    k,
+                    &ic::REFRESH,
+                    "Refresh audio devices",
+                    true,
+                    |s, _| s.refresh_devices(),
+                )),
+        )
+        .child(device_select(
+            s,
+            k,
+            layer,
+            "output-select",
+            &device_labels(&s.output_devices),
+            choice_label(&s.output_devices, &s.output_device),
+            "No output",
+            "Audio output",
+            &theme::icons::VOLUME,
+            !s.output_devices.is_empty(),
+            &s.output_picker,
+            |s: &mut SoundboardApp| &mut s.output_picker,
+            |s: &mut SoundboardApp, v: &str, _| {
+                if let Some(index) = s
+                    .output_devices
+                    .iter()
+                    .position(|choice| choice.label() == v)
+                {
+                    s.choose_output(index);
+                }
+            },
+        ));
+    let mut status_row = row()
+        .key("output-status")
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().key("route-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(route_color),
+        )
+        .child(
+            text(route_text)
+                .key("route-label")
+                .font(type_::MONO_SMALL)
+                .color(route_color),
+        );
+    output_block = output_block.child(status_row.clone());
+    let _ = &mut status_row;
+    if let Some(hint) = route_hint {
+        output_block = output_block.child(
+            text(hint)
+                .key("output-hint")
+                .font(type_::LABEL)
+                .color(p().ink_muted)
+                .wrap(),
+        );
+    }
+
+    let input_ready = s.input_device.is_some();
+    let mic_level = normalize_peak(s.mic_level);
+    let input_block = col()
+        .key("input-block")
+        .w_full()
+        .gap(4.0)
+        .child(field_label("VOICE INPUT"))
+        .child(device_select(
+            s,
+            k,
+            layer,
+            "input-select",
+            &device_labels(&s.input_devices),
+            choice_label(&s.input_devices, &s.input_device),
+            "No microphone",
+            "Input microphone",
+            &theme::icons::MIC,
+            !s.input_devices.is_empty(),
+            &s.input_picker,
+            |s: &mut SoundboardApp| &mut s.input_picker,
+            |s: &mut SoundboardApp, v: &str, _| {
+                if let Some(index) = s
+                    .input_devices
+                    .iter()
+                    .position(|choice| choice.label() == v)
+                {
+                    s.choose_input(index);
+                }
+            },
+        ))
+        .child(
+            row()
+                .key("input-status")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(s.input_summary())
+                        .key("input-summary")
+                        .font(type_::MONO_SMALL)
+                        .color(if input_ready {
+                            p().ink_muted
+                        } else {
+                            p().signal
+                        })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    row()
+                        .key("mic-signal")
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text("SIGNAL")
+                                .key("signal-label")
+                                .font(type_::MONO_SMALL)
+                                .color(p().ink_muted),
+                        )
+                        .child(
+                            el().key("mic-level-wrap").w(64.0).child(
+                                Progress::new(Some(mic_level))
+                                    .height(4.0)
+                                    .color(p().green)
+                                    .track_color(p().line)
+                                    .build(k)
+                                    .key("mic-level"),
+                            ),
+                        ),
+                ),
+        );
+
+    let monitor_on = s.monitor_device.is_some();
+    let monitor_block = col()
+        .key("monitor-block")
+        .w_full()
+        .gap(4.0)
+        .child(field_label("HEADPHONE MONITOR"))
+        .child(device_select(
+            s,
+            k,
+            layer,
+            "monitor-select",
+            &monitor_device_labels(&s.monitor_devices),
+            s.monitor_device
+                .as_ref()
+                .and_then(|name| {
+                    s.monitor_devices
+                        .iter()
+                        .find(|choice| &choice.name == name)
+                        .map(|choice| choice.label())
+                })
+                .or_else(|| Some("None".to_string())),
+            "No monitor",
+            "Headphone monitor",
+            &theme::icons::HEADPHONES,
+            s.output_device.is_some(),
+            &s.monitor_picker,
+            |s: &mut SoundboardApp| &mut s.monitor_picker,
+            |s: &mut SoundboardApp, v: &str, _| {
+                let index = if v == "None" {
+                    0
+                } else {
+                    s.monitor_devices
+                        .iter()
+                        .position(|choice| choice.label() == v)
+                        .map(|index| index + 1)
+                        .unwrap_or(0)
+                };
+                s.choose_monitor(index);
+            },
+        ))
+        .child(
+            row()
+                .key("monitor-status")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("HEAR THE MIX IN HEADPHONES")
+                        .key("monitor-hint")
+                        .font(type_::MONO_SMALL)
+                        .color(p().ink_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .key("monitor-state")
+                        .gap(8.0)
+                        .items_center()
+                        .child(el().key("monitor-dot").size(6.0, 6.0).radius(3.0).fill(
+                            if monitor_on {
+                                p().green
+                            } else {
+                                p().line_strong
+                            },
+                        ))
+                        .child(
+                            text(if monitor_on { "ON" } else { "OFF" })
+                                .key("monitor-state-text")
+                                .font(type_::MONO_SMALL)
+                                .color(if monitor_on { p().green } else { p().ink_muted }),
+                        ),
+                ),
+        );
+
+    let headphones_only_row = routing_switch_row(
+        k,
+        "headphones-only-row",
+        "Headphones only",
+        if s.headphones_only {
+            "SOUNDS SKIP THE VIRTUAL MIC".to_string()
+        } else {
+            "Sounds also go to the virtual mic".to_string()
+        },
+        if s.headphones_only {
+            p().green
+        } else {
+            p().ink_muted
+        },
+        Switch::new(s.headphones_only)
+            .label("Play the sounds on the headphones only")
+            .hide_label()
+            .disabled(!monitor_on)
+            .on_toggle(|s: &mut SoundboardApp| {
+                let next = !s.headphones_only;
+                s.toggle_headphones_only(next);
+            })
+            .build(k),
+    );
+
+    let voice_row = routing_switch_row(
+        k,
+        "voice-mix-row",
+        "Mix my voice",
+        "Voice + sounds on one channel".to_string(),
+        p().ink_muted,
+        Switch::new(s.mic_monitor)
+            .label("Mix the microphone with the sounds")
+            .hide_label()
+            .disabled(!input_ready)
+            .on_toggle(|s: &mut SoundboardApp| {
+                let next = !s.mic_monitor;
+                s.toggle_mic_monitor(next);
+            })
+            .build(k),
+    );
+    let _ = k;
+
+    col()
+        .key("routing-plate")
+        .w_full()
+        .radius(12.0)
+        .fill(p().paper_hi)
+        .padding(12.0)
+        .gap(8.0)
+        .child(output_block)
+        .child(Divider::horizontal().build(k).key("plate-divider-1"))
+        .child(input_block)
+        .child(Divider::horizontal().build(k).key("plate-divider-2"))
+        .child(monitor_block)
+        .child(Divider::horizontal().build(k).key("plate-divider-3"))
+        .child(headphones_only_row)
+        .child(voice_row)
+}
+
+fn routing_switch_row(
+    _k: &Kit,
+    key: &'static str,
+    title: &'static str,
+    subtitle: String,
+    subtitle_color: Color,
+    switch: El,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .pt(8.0)
+        .child(
+            col()
+                .key("switch-text")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .key("switch-title")
+                        .font(type_::BODY_MEDIUM)
+                        .color(p().ink),
+                )
+                .child(
+                    text(subtitle)
+                        .key("switch-subtitle")
+                        .font(type_::MONO_SMALL)
+                        .color(subtitle_color)
+                        .wrap(),
+                ),
+        )
+        .child(switch)
+}
+
+fn render_meter_card(s: &SoundboardApp) -> El {
+    let peak = s.output_level_l.max(s.output_level_r);
+    let peak_text = match peak_to_db(peak) {
+        Some(db) => format!("{db:>5.1}"),
+        None => "  −∞  ".to_string(),
+    };
+    let level_l = normalize_peak(s.output_level_l);
+    let level_r = normalize_peak(s.output_level_r);
+    let status = if s.headphones_only {
+        "HEADPHONES ONLY"
+    } else if s.output_is_virtual() {
+        "ROUTING ACTIVE"
+    } else {
+        "MONITOR ONLY"
+    };
+    col()
+        .key("meter-card")
+        .w_full()
+        .radius(12.0)
+        .fill(p().console_hi)
+        .padding(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .key("meter-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("OUTPUT LEVEL")
+                        .key("meter-title")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                )
+                .child(
+                    row()
+                        .key("meter-peak")
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(peak_text)
+                                .key("peak-value")
+                                .font(type_::MONO_SMALL)
+                                .color(p().amber),
+                        )
+                        .child(
+                            text("dB")
+                                .key("peak-unit")
+                                .font(type_::MONO_SMALL)
+                                .color(p().cream_muted),
+                        ),
+                ),
+        )
+        .child(
+            canvas_with(move |[w, h], _scale| vu_meter_shape(level_l, level_r, w, h))
+                .key("vu-meter")
+                .w_full()
+                .h(128.0),
+        )
+        .child(
+            row()
+                .key("meter-scale")
+                .w_full()
+                .px(4.0)
+                .justify_between()
+                .child(scale_label("-48"))
+                .child(scale_label("-24"))
+                .child(scale_label("-12"))
+                .child(scale_label("-6"))
+                .child(scale_label("0")),
+        )
+        .child(
+            row()
+                .key("meter-footer")
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .pt(8.0)
+                .child(legend_dot(p().amber, "L"))
+                .child(legend_dot(p().green, "R"))
+                .child(el().key("meter-spacer").grow(1.0))
+                .child(
+                    text(status)
+                        .key("meter-status")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                ),
+        )
+}
+
+fn scale_label(label: &'static str) -> El {
+    text(label)
+        .font(type_::MONO_SMALL)
+        .color(p().cream_muted.alpha(0.55))
+}
+
+fn legend_dot(color: Color, label: &'static str) -> El {
+    row()
+        .key(format!("legend-{label}"))
+        .gap(4.0)
+        .items_center()
+        .child(el().key("dot").size(6.0, 6.0).radius(3.0).fill(color))
+        .child(
+            text(label)
+                .key("legend-label")
+                .font(type_::MONO_SMALL)
+                .color(color),
+        )
+}
+
+fn vu_meter_shape(level_l: f32, level_r: f32, w: f32, h: f32) -> Shape {
+    if w <= 0.0 || h <= 0.0 {
+        return Shape::new();
+    }
+    let pivot = [w / 2.0, h * 0.91];
+    let radius = (w.min(h * 1.6)) * 0.43;
+    let angle = |t: f32| (160.0 - 140.0 * t.clamp(0.0, 1.0)).to_radians();
+    let point = |t: f32, r: f32| {
+        let a = angle(t);
+        [pivot[0] + a.cos() * r, pivot[1] - a.sin() * r]
+    };
+    let mut shape = Shape::new();
+    let arc: Vec<[f32; 2]> = (0..=48).map(|i| point(i as f32 / 48.0, radius)).collect();
+    shape = shape.stroke(arc, 1.0, p().cream_muted.alpha(0.28));
+    for i in 0..=40 {
+        let t = i as f32 / 40.0;
+        let major = i % 5 == 0;
+        let hot = t > 0.88;
+        let len = (if major { 10.0 } else { 5.0 }) + if hot { 2.0 } else { 0.0 };
+        let color = if hot {
+            p().signal.alpha(0.75)
+        } else if major {
+            p().cream_muted.alpha(0.58)
+        } else {
+            p().cream_muted.alpha(0.25)
+        };
+        shape = shape.line(
+            point(t, radius),
+            point(t, radius + len),
+            if major { 1.4 } else { 1.0 },
+            LineCap::Butt,
+            color,
+        );
+    }
+    // R needle first (under), then L on top.
+    shape = shape.line(
+        pivot,
+        point(level_r, radius * 0.84),
+        1.4,
+        LineCap::Round,
+        p().green,
+    );
+    shape = shape.line(
+        pivot,
+        point(level_l, radius * 0.94),
+        2.0,
+        LineCap::Round,
+        p().amber,
+    );
+    let hub = circle_path(pivot[0], pivot[1], 4.0);
+    shape = shape.fill_path(&hub, p().cream);
+    shape
+}
+
+fn render_transport(s: &SoundboardApp, k: &Kit) -> El {
+    let playing = s.is_playing();
+    let (status_text, status_color) = if playing {
+        ("ON AIR", p().signal)
+    } else if s.transport.is_some() {
+        ("PAUSED", p().amber)
+    } else {
+        ("READY", p().cream_muted.alpha(0.45))
+    };
+    let selected = s.selected_sound();
+    let title = selected.map(|sound| sound.title.clone());
+    let subtitle = match selected {
+        Some(sound) => format!(
+            "{} · {} · {}",
+            sound.format_label(),
+            format_duration(sound.duration()),
+            sound.location_label()
+        ),
+        None => "Choose a pad from the bank to start".to_string(),
+    };
+    let duration = s.selected_duration();
+    let play_label = if playing { "Pause" } else { "Play" };
+
+    let now_playing = col()
+        .key("now-playing")
+        .w(256.0)
+        .gap(4.0)
+        .child(
+            row()
+                .key("transport-status")
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().key("status-dot")
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(status_color),
+                )
+                .child(
+                    text(status_text)
+                        .key("status-text")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                ),
+        )
+        .child(
+            text(title.unwrap_or_else(|| "No sound selected".to_string()))
+                .key("transport-title")
+                .font(type_::TITLE)
+                .color(p().cream)
+                .truncate(),
+        )
+        .child(
+            text(subtitle)
+                .key("transport-subtitle")
+                .font(type_::MONO_SMALL)
+                .color(p().cream_muted)
+                .truncate(),
+        );
+
+    let center = col()
+        .key("transport-center")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .justify_center()
+        .gap(4.0)
+        .child(
+            row()
+                .key("transport-controls")
+                .w_full()
+                .justify_center()
+                .items_center()
+                .gap(8.0)
+                .child(ghost_icon_button(
+                    k,
+                    &theme::icons::SKIP_BACK,
+                    "Previous track",
+                    !s.sounds.is_empty(),
+                    |s, _| {
+                        s.previous();
+                    },
+                ))
+                .child(
+                    IconButton::new(if playing {
+                        &theme::icons::PAUSE
+                    } else {
+                        &theme::icons::PLAY
+                    })
+                    .variant(IconButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .side(40.0)
+                    .label(format!("{play_label} the selected track"))
+                    .help(format!("{play_label} · Ctrl+P"))
+                    .on_press(|s: &mut SoundboardApp, _: &mut Tx| s.toggle_playback())
+                    .build(k)
+                    .key("play-pause"),
+                )
+                .child(ghost_icon_button(
+                    k,
+                    &ic::STOP,
+                    "Stop",
+                    s.transport.is_some(),
+                    |s, _| {
+                        s.stop_playback();
+                    },
+                ))
+                .child(ghost_icon_button(
+                    k,
+                    &theme::icons::SKIP_FORWARD,
+                    "Next track",
+                    !s.sounds.is_empty(),
+                    |s, _| {
+                        s.skip(1);
+                    },
+                ))
+                .child(el().key("transport-spacer").w(8.0))
+                .child(
+                    IconButton::new(&theme::icons::REPEAT)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .side(32.0)
+                        .pressed(s.looping)
+                        .label("Loop the selected track")
+                        .help("Loop the track · Ctrl+L")
+                        .on_press(|s: &mut SoundboardApp, _: &mut Tx| s.toggle_loop())
+                        .build(k)
+                        .key("loop-toggle"),
+                ),
+        )
+        .child(
+            row()
+                .key("timeline")
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    text(s.playhead_time())
+                        .key("playhead-time")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                )
+                .child(
+                    el().key("seek-wrap")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .max_w(512.0)
+                        .child(
+                            Slider::new("seek", s.playhead_ratio() * 100.0)
+                                .range(0.0..=100.0)
+                                .step(0.1)
+                                .label("Track position")
+                                .hide_label()
+                                .fill()
+                                .disabled(duration <= 0.0)
+                                .on_change(|s: &mut SoundboardApp, v, done| {
+                                    s.seek_slider_change(v, done);
+                                })
+                                .build(k),
+                        ),
+                )
+                .child(
+                    text(format_duration(duration))
+                        .key("track-duration")
+                        .font(type_::MONO_SMALL)
+                        .color(p().cream_muted),
+                ),
+        );
+
+    let muted_icon = if s.muted || s.master_volume <= 0.001 {
+        &theme::icons::VOLUME_X
+    } else {
+        &theme::icons::VOLUME
+    };
+    let right = row()
+        .key("master-volume")
+        .w(224.0)
+        .items_center()
+        .justify_end()
+        .gap(12.0)
+        .child(ghost_icon_button(
+            k,
+            muted_icon,
+            if s.muted { "Unmute" } else { "Mute" },
+            true,
+            |s, _| s.toggle_mute(),
+        ))
+        .child(
+            col()
+                .key("master-stack")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .max_w(128.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .key("master-header")
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            text("MASTER")
+                                .key("master-label")
+                                .font(type_::MONO_SMALL)
+                                .color(p().cream_muted),
+                        )
+                        .child(
+                            text(s.volume_summary())
+                                .key("master-value")
+                                .font(type_::MONO_SMALL)
+                                .color(if s.muted { p().amber } else { p().cream_muted }),
+                        ),
+                )
+                .child(
+                    Slider::new("master-volume-slider", s.master_volume * 100.0)
+                        .range(0.0..=100.0)
+                        .step(1.0)
+                        .label("Master volume")
+                        .hide_label()
+                        .fill()
+                        .value_text(s.volume_summary())
+                        .on_change(|s: &mut SoundboardApp, v, done| {
+                            s.apply_master_volume(v / 100.0);
+                            if done {
+                                s.save_state();
+                            }
+                        })
+                        .build(k),
+                ),
+        );
+
+    // The player floats: it keeps the old transport bar's 96pt footprint (so
+    // the Auto page-size geometry is unchanged) but draws as a detached,
+    // shadowed card over the page canvas instead of a docked full-width bar.
+    col()
+        .key("transport")
+        .w_full()
+        .h(TRANSPORT_H)
+        .px(16.0)
+        .pt(4.0)
+        .pb(16.0)
+        .child(
+            col()
+                .key("transport-card")
+                .w_full()
+                .h_full()
+                .radius(16.0)
+                .fill(p().console_hi)
+                .shadow(6.0, 10.0, Color::BLACK.alpha(0.4))
+                .child(
+                    row()
+                        .key("transport-row")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .px(28.0)
+                        .gap(32.0)
+                        .items_center()
+                        .child(now_playing)
+                        .child(center)
+                        .child(right),
+                ),
+        )
+}
+
+fn render_empty_state(s: &SoundboardApp, k: &Kit) -> El {
+    let _ = s;
+    let mut bars = row().key("slot-bars").w_full().h(32.0).gap(4.0).items_end();
+    for i in 0..24 {
+        let height =
+            4.0 + (i as f32 * 0.73).sin().abs() * 22.0 + (i as f32 * 0.21).cos().abs() * 8.0;
+        bars = bars.child(
+            el().key(format!("slot-bar-{i}"))
+                .grow(1.0)
+                .h(height)
+                .radius(2.0)
+                .fill(if i % 7 == 0 {
+                    p().cream_muted.alpha(0.4)
+                } else {
+                    p().console_line
+                }),
+        );
+    }
+    col()
+        .key("empty-state")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .radius(PANE_RADIUS)
+        .fill(p().paper)
+        .shadow(6.0, 10.0, Color::BLACK.alpha(0.4))
+        .clip_rounded(PANE_RADIUS)
+        .padding(32.0)
+        .center()
+        .child(
+            row()
+                .key("empty-card")
+                .w_full()
+                .max_w(900.0)
+                .radius(12.0)
+                .fill(p().paper_hi)
+                .clip_rounded(12.0)
+                .child(
+                    col()
+                        .key("empty-left")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .padding(24.0)
+                        .gap(16.0)
+                        .items_start()
+                        .child(section_label("EMPTY BANK", p().signal))
+                        .child(
+                            text("Put your first\nsound on air.")
+                                .key("empty-title")
+                                .font(TextStyle::new(28.0, 600.0).lh(30.0))
+                                .color(p().ink)
+                                .wrap(),
+                        )
+                        .child(
+                            text("Add an audio file and turn it into a pad on your console. You can also drop it here.")
+                                .key("empty-hint")
+                                .font(type_::BODY)
+                                .color(p().ink_muted)
+                                .wrap()
+                                .max_w(384.0),
+                        )
+                        .child(
+                            Button::new("Add your first sound…")
+                                .variant(ButtonVariant::Submit)
+                                .icon(&ic::PLUS)
+                                .on_press(|s: &mut SoundboardApp, tx: &mut Tx| {
+                                    s.open_file_dialog(tx)
+                                })
+                                .build(k)
+                                .key("empty-add"),
+                        )
+                        .child(
+                            row()
+                                .key("empty-formats")
+                                .gap(8.0)
+                                .items_center()
+                                .child(ic_el(&ic::WAVEFORM, 14.0, p().ink_muted))
+                                .child(
+                                    text("MP3 · WAV · OGG · FLAC")
+                                        .key("formats-label")
+                                        .font(type_::MONO_SMALL)
+                                        .color(p().ink_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("empty-slot")
+                        .w(192.0)
+
+                        .h_full()
+                        .fill(p().console)
+                        .padding(20.0)
+                        .gap(12.0)
+                        .justify_between()
+                        .child(
+                            row()
+                                .key("slot-top")
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    text("SLOT 01")
+                                        .key("slot-label")
+                                        .font(type_::MONO_SMALL)
+                                        .color(p().cream_muted),
+                                )
+                                .child(
+                                    Badge::new("EMPTY")
+                                        .mono()
+                                        .build(k)
+                                        .key("slot-badge"),
+                                ),
+                        )
+                        .child(
+                            text("Waiting for\nthe first file.")
+                                .key("slot-message")
+                                .font(TextStyle::new(22.0, 600.0).lh(25.0))
+                                .color(p().cream)
+                                .wrap(),
+                        )
+                        .child(bars),
+                ),
+        )
+}
+
+fn render_settings(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
+    let panel: El = match s.settings_section {
+        super::SettingsSection::Preferences => render_settings_preferences(s, k),
+        super::SettingsSection::About => render_settings_about(s, k),
+    };
+    let _ = layer;
+    col()
+        .key("settings")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .radius(PANE_RADIUS)
+        .fill(p().paper)
+        .shadow(6.0, 10.0, Color::BLACK.alpha(0.4))
+        .clip_rounded(PANE_RADIUS)
+        .px(40.0)
+        .py(32.0)
+        .gap(16.0)
+        .child(
+            row()
+                .key("settings-header")
+                .w_full()
+                .justify_between()
+                .items_end()
+                .gap(12.0)
+                .child(
+                    text("Settings")
+                        .key("settings-title")
+                        .font(TextStyle::new(18.0, 600.0))
+                        .color(p().cream),
+                )
+                .child(
+                    Button::new("Back to the board")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .leading(ic_el(&ic::ARROW_LEFT, 14.0, p().cream))
+                        .on_press(|s: &mut SoundboardApp, _: &mut Tx| s.close_settings())
+                        .build(k)
+                        .key("settings-back"),
+                ),
+        )
+        .child(
+            row()
+                .key("settings-body")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .items_stretch()
+                .gap(16.0)
+                .child(render_settings_nav(s))
+                .child(
+                    col()
+                        .key("settings-panel")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .radius(12.0)
+                        .fill(p().paper_hi)
+                        .padding(16.0)
+                        .gap(12.0)
+                        .child(panel),
+                ),
+        )
+}
+
+fn render_settings_nav(s: &SoundboardApp) -> El {
+    let mut nav = col().key("settings-nav").w(232.0).gap(4.0);
+    for section in super::SettingsSection::ALL {
+        let selected = s.settings_section == section;
+        nav = nav.child(
+            el().key(format!("settings-nav-{}", label_key(section)))
+                .role("button")
+                .label(section.label())
+                .focusable(true)
+                .checked(selected)
+                .w_full()
+                .h(36.0)
+                .px(12.0)
+                .radius(8.0)
+                .fill(if selected { p().paper_lo } else { p().paper_hi })
+                .hover(p().paper_lo)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut SoundboardApp, _: &mut Tx| {
+                    s.choose_settings_section(section)
+                })
+                .child(
+                    row()
+                        .key("nav-row")
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(section.label())
+                                .key("nav-label")
+                                .font(type_::MONO_SMALL)
+                                .color(if selected { p().cream } else { p().ink_muted }),
+                        )
+                        .child(ic_el(
+                            &ic::CHEVRON_RIGHT,
+                            12.0,
+                            if selected {
+                                p().blue
+                            } else {
+                                p().ink_muted.alpha(0.35)
+                            },
+                        )),
+                ),
+        );
+    }
+    nav
+}
+
+fn label_key(section: super::SettingsSection) -> &'static str {
+    match section {
+        super::SettingsSection::Preferences => "preferences",
+        super::SettingsSection::About => "about",
+    }
+}
+
+fn settings_heading(title: &str, subtitle: &str) -> El {
+    col()
+        .key("settings-heading")
+        .gap(4.0)
+        .child(
+            text(title.to_string())
+                .key("heading-title")
+                .font(TextStyle::new(17.0, 600.0))
+                .color(p().ink)
+                .truncate(),
+        )
+        .child(
+            text(subtitle.to_string())
+                .key("heading-subtitle")
+                .font(TextStyle::new(11.0, 400.0).mono().lh(15.0))
+                .color(p().ink_muted)
+                .wrap(),
+        )
+}
+
+fn render_settings_preferences(s: &SoundboardApp, k: &Kit) -> El {
+    let on = s.polyphonic;
+    col()
+        .key("settings-preferences")
+        .gap(20.0)
+        .child(settings_heading(
+            "Preferences",
+            "How the board behaves while you play.",
+        ))
+        .child(Divider::horizontal().build(k).key("pref-rule"))
+        .child(
+            row()
+                .key("polyphonic-row")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(24.0)
+                .pt(4.0)
+                .child(
+                    col()
+                        .key("polyphonic-text")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("Overlapping sounds")
+                                .key("polyphonic-title")
+                                .font(type_::BODY_MEDIUM)
+                                .color(p().ink),
+                        )
+                        .child(
+                            text("A new pad plays on top of the one already on air instead of interrupting it, so a sting can sit under a voice or two clips can run together. Triggering the same pad again restarts it; stop or Esc still silences everything.")
+                                .key("polyphonic-desc")
+                                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                                .color(p().ink_muted)
+                                .wrap()
+                                .max_w(640.0),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("polyphonic-control")
+                        .gap(12.0)
+                        .items_center()
+                        .child(
+                            text(if on { "ON" } else { "OFF" })
+                                .key("polyphonic-state")
+                                .font(type_::MONO_SMALL)
+                                .color(if on { p().green } else { p().ink_muted }),
+                        )
+                        .child(
+                            Switch::new(on)
+                                .label("Play pads on top of each other")
+                                .hide_label()
+                                .on_toggle(|s: &mut SoundboardApp| {
+                                    let next = !s.polyphonic;
+                                    s.toggle_polyphonic(next);
+                                })
+                                .build(k)
+                                .key("polyphonic-switch"),
+                        ),
+                ),
+        )
+}
+
+fn render_settings_about(s: &SoundboardApp, k: &Kit) -> El {
+    let release = s.latest_release.as_ref();
+    let latest_text = release
+        .map(|r| format!("v{}", r.version))
+        .unwrap_or_else(|| "—".into());
+    let latest_color = match release {
+        Some(r) if r.is_newer() => p().green,
+        _ => p().ink,
+    };
+    let build_text = if cfg!(debug_assertions) {
+        "Development"
+    } else {
+        "Release"
+    };
+    let build_color = if cfg!(debug_assertions) {
+        p().amber
+    } else {
+        p().ink
+    };
+
+    let (status_text, status_color): (String, Color) = if s.checking_updates {
+        (
+            "Checking GitHub for the latest release…".into(),
+            p().ink_muted,
+        )
+    } else if let Some(error) = &s.update_check_error {
+        (error.clone(), p().signal)
+    } else {
+        match release {
+            Some(r) if r.is_newer() && r.setup.is_some() => (
+                format!(
+                    "v{} is ready: download it and the setup does the rest.",
+                    r.version
+                ),
+                p().green,
+            ),
+            Some(r) if r.is_newer() => (
+                format!("v{} is published without a Windows setup.", r.version),
+                p().amber,
+            ),
+            Some(_) => (
+                format!(
+                    "You are on the latest release, v{}.",
+                    crate::update::CURRENT_VERSION
+                ),
+                p().ink_muted,
+            ),
+            None => ("No release found on GitHub yet.".into(), p().ink_muted),
+        }
+    };
+
+    let notes_meta = match release {
+        Some(r) => match &r.published_at {
+            Some(date) if date.len() >= 10 => {
+                format!("v{} · published {}", r.version, &date[..10])
+            }
+            _ => format!("v{}", r.version),
+        },
+        None => "Nothing to show yet".to_string(),
+    };
+
+    let notes_body: El = match release {
+        None if s.checking_updates => row()
+            .key("checking-row")
+            .gap(8.0)
+            .items_center()
+            .child(Spinner::new().size(14.0).build(k).key("checking-spinner"))
+            .child(settings_placeholder("Checking GitHub…", p().ink_muted)),
+        None if s.update_check_error.is_some() => settings_placeholder(
+            s.update_check_error.as_deref().unwrap_or_default(),
+            p().signal,
+        ),
+        None => settings_placeholder(
+            "No published release to read. Publish one on GitHub and press Check for updates.",
+            p().ink_muted,
+        ),
+        Some(r) if r.notes.trim().is_empty() => {
+            settings_placeholder("This release has no notes.", p().ink_muted)
+        }
+        Some(r) => release_notes_body(&r.notes),
+    };
+
+    let mut updates_card = Card::new()
+        .accent(p().blue)
+        .title("Updates", Some(&ic::DOWNLOAD))
+        .child(
+            row()
+                .key("about-facts")
+                .gap(32.0)
+                .pt(4.0)
+                .child(
+                    col()
+                        .key("fact-latest")
+                        .gap(4.0)
+                        .child(field_label("LATEST"))
+                        .child(
+                            text(latest_text)
+                                .key("latest-value")
+                                .font(TextStyle::new(14.0, 400.0).mono())
+                                .color(latest_color),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("fact-build")
+                        .gap(4.0)
+                        .child(field_label("BUILD"))
+                        .child(
+                            text(build_text)
+                                .key("build-value")
+                                .font(TextStyle::new(14.0, 400.0).mono())
+                                .color(build_color),
+                        ),
+                ),
+        )
+        .child(
+            text(status_text)
+                .key("update-status")
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                .color(status_color)
+                .wrap()
+                .w_full(),
+        );
+    if let Some(error) = &s.update_error {
+        updates_card = updates_card.child(
+            Callout::danger()
+                .description(error.clone())
+                .build(k)
+                .key("update-error-box"),
+        );
+    }
+    let version_block = updates_card
+        .action(
+            Button::new(if s.checking_updates {
+                "Checking…"
+            } else {
+                "Check for updates"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .icon(&ic::REFRESH)
+            .disabled(s.checking_updates || s.update_downloading)
+            .on_press(|s: &mut SoundboardApp, _: &mut Tx| s.check_updates())
+            .build(k)
+            .key("check-updates"),
+        )
+        .action(
+            Button::new(if s.update_downloading {
+                "Downloading…"
+            } else {
+                "Install update"
+            })
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&ic::CIRCLE_CHECK)
+            .disabled(!(s.available_update.is_some() && !s.update_downloading))
+            .on_press(|s: &mut SoundboardApp, _: &mut Tx| s.install_update())
+            .build(k)
+            .key("install-update"),
+        )
+        .build(k)
+        .key("about-version");
+
+    col()
+        .key("settings-about")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(16.0)
+        .child(settings_heading(
+            &format!("SimpleSoundboard {}", crate::update::CURRENT_TAG),
+            "Version, updates, release notes and where the bank is saved.",
+        ))
+        .child(version_block)
+        .child(Divider::horizontal().build(k).key("about-rule"))
+        .child(
+            col()
+                .key("release-notes-block")
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .pt(4.0)
+                .child(
+                    row()
+                        .key("notes-header")
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            col()
+                                .key("notes-meta-stack")
+                                .gap(4.0)
+                                .child(section_label("RELEASE NOTES", p().ink_muted))
+                                .child(
+                                    text(notes_meta)
+                                        .key("notes-meta")
+                                        .font(type_::MONO_SMALL)
+                                        .color(p().ink_muted),
+                                ),
+                        )
+                        .child(
+                            Button::new("Open on GitHub")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
+                                .disabled(release.is_none())
+                                .on_press(|s: &mut SoundboardApp, tx: &mut Tx| {
+                                    s.open_release_page(tx)
+                                })
+                                .build(k)
+                                .key("open-github"),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("release-notes-scroll")
+                        .grow(1.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .w_full()
+                        .scroll(ScrollSpec::default())
+                        .child(notes_body),
+                ),
+        )
+        .child(
+            row()
+                .key("settings-file-row")
+                .gap(8.0)
+                .items_center()
+                .child(field_label("SETTINGS FILE"))
+                .child(
+                    text(match s.state_file_path() {
+                        Some(path) => path.to_string_lossy().into_owned(),
+                        None => "Not available".into(),
+                    })
+                    .key("settings-file-path")
+                    .font(type_::MONO_SMALL)
+                    .color(p().ink_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+                ),
+        )
+}
+
+fn settings_placeholder(message: &str, color: Color) -> El {
+    text(message.to_string())
+        .key("settings-placeholder")
+        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+        .color(color)
+        .w_full()
+        .wrap()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ReleaseNoteLine {
     Heading(String),
     Bullet(String),
     Text(String),
 }
 
-/// Split a release body into the pieces the settings page renders.
-pub(super) fn release_note_lines(body: &str) -> Vec<ReleaseNote> {
-    let mut notes = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "---" || trimmed == "***" {
+fn release_note_lines(body: &str) -> Vec<ReleaseNoteLine> {
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line == "---" || line == "***" {
             continue;
         }
-        if trimmed.starts_with('#') {
-            let heading = strip_note_markup(trimmed.trim_start_matches('#').trim());
-            if !heading.is_empty() {
-                notes.push(ReleaseNote::Heading(heading));
-            }
-            continue;
+        if let Some(rest) = line.strip_prefix('#') {
+            out.push(ReleaseNoteLine::Heading(strip_note_markup(rest.trim())));
+        } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            out.push(ReleaseNoteLine::Bullet(strip_note_markup(rest.trim())));
+        } else {
+            out.push(ReleaseNoteLine::Text(strip_note_markup(line)));
         }
-        if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            let item = strip_note_markup(item);
-            if !item.is_empty() {
-                notes.push(ReleaseNote::Bullet(item));
-            }
-            continue;
-        }
-        notes.push(ReleaseNote::Text(strip_note_markup(trimmed)));
     }
-    notes
+    out
 }
 
-/// Drop the emphasis markers that would otherwise show up as punctuation.
 fn strip_note_markup(text: &str) -> String {
     text.replace("**", "")
         .replace("__", "")
@@ -3702,1016 +3697,856 @@ fn strip_note_markup(text: &str) -> String {
         .replace("&gt;", ">")
 }
 
-fn release_notes_body(body: &str) -> AnyElement {
-    let p = palette();
-    let mut rows: Vec<AnyElement> = Vec::new();
-    for note in release_note_lines(body) {
-        rows.push(match note {
-            ReleaseNote::Heading(text) => div()
-                .pt_1()
-                .font_family(MONO_FONT)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.ink_muted)
-                .child(text)
-                .into_any_element(),
-            ReleaseNote::Bullet(text) => h_flex()
-                .items_start()
-                .gap_2()
-                .child(div().text_sm().text_color(p.ink_muted).child("•"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .line_height(relative(1.45))
-                        .text_color(p.ink)
-                        .child(text),
-                )
-                .into_any_element(),
-            ReleaseNote::Text(text) => div()
-                .text_sm()
-                .line_height(relative(1.45))
-                .text_color(p.ink)
-                .child(text)
-                .into_any_element(),
-        });
-    }
-
-    div()
-        .w_full()
-        .v_flex()
-        .gap_2()
-        .pb_2()
-        .children(rows)
-        .into_any_element()
-}
-
-fn sidebar_nav_button(
-    cx: &App,
-    id: &'static str,
-    icon: AppIcon,
-    label: &'static str,
-    active: bool,
-    alert: bool,
-) -> Button {
-    let p = palette();
-    let color = if active { p.cream } else { p.cream_muted };
-    let icon_color = if active { p.amber } else { color };
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(if active { p.console_hi } else { p.console })
-                .foreground(color)
-                .hover(p.console_hi)
-                .active(p.console_line),
-        )
-        .w(px(64.0))
-        .h(px(54.0))
-        .p_0()
-        .rounded(cx.theme().radius_lg)
-        .tab_stop(false)
-        .accessibility_label(label)
-        .tooltip(label)
-        .child(
-            v_flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .relative()
-                        .child(Icon::new(icon).size_5().text_color(icon_color))
-                        .when(alert, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .top(px(-2.0))
-                                    .right(px(-4.0))
-                                    .size_1p5()
-                                    .rounded_full()
-                                    .bg(p.signal),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(color)
-                        .child(label),
-                ),
-        )
-}
-
-fn console_icon_button(
-    cx: &App,
-    id: &'static str,
-    icon: AppIcon,
-    tooltip: &'static str,
-    enabled: bool,
-) -> Button {
-    let p = palette();
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(p.console)
-                .foreground(if enabled {
-                    p.cream
-                } else {
-                    p.cream_muted.opacity(0.45)
-                })
-                .hover(p.console_hi)
-                .active(p.console_line),
-        )
-        .size_8()
-        .p_0()
-        .rounded(cx.theme().radius)
-        .icon(Icon::new(icon).size_4().text_color(if enabled {
-            p.cream
-        } else {
-            p.cream_muted.opacity(0.45)
-        }))
-        .accessibility_label(tooltip)
-        .tooltip(tooltip)
-        .disabled(!enabled)
-}
-
-fn legend_dot(color: Hsla, label: &'static str) -> impl IntoElement {
-    h_flex()
-        .gap_1()
-        .items_center()
-        .child(div().size_1p5().rounded_full().bg(color))
-        .child(
-            div()
-                .font_family(MONO_FONT)
-                .text_xs()
-                .text_color(color)
-                .child(label),
-        )
-}
-
-fn placeholder_waveform() -> Vec<f32> {
-    (0..28)
-        .map(|index| 0.2 + ((index as f32 * 0.7).sin().abs() * 0.5))
-        .collect()
-}
-
-/// Horizontal space the pad waveform has to itself: `p_4` on both sides plus
-/// the 1px tile border.
-const WAVEFORM_INSET_X: f32 = 34.0;
-
-/// Gap between two waveform bars (`gap_1`) and the thinnest a bar may get.
-const WAVEFORM_BAR_GAP: f32 = 4.0;
-const WAVEFORM_BAR_MIN_WIDTH: f32 = 1.0;
-
-/// Bars the pad waveform can show without spilling out of a pad that is
-/// `tile_width` wide.
-///
-/// Bars sit in a row with a fixed gap, so their minimum footprint is wider
-/// than a narrow pad's content box. Dropping bars there keeps the envelope
-/// inside the tile instead of letting the last ones overflow it.
-fn waveform_bar_capacity(tile_width: f32) -> usize {
-    let inner = (tile_width - WAVEFORM_INSET_X).max(1.0);
-    ((inner + WAVEFORM_BAR_GAP) / (WAVEFORM_BAR_MIN_WIDTH + WAVEFORM_BAR_GAP))
-        .floor()
-        .max(1.0) as usize
-}
-
-/// Max-pool a peak envelope down to at most `bars` values, keeping the
-/// loudest sample of each span so transients survive the reduction.
-fn fit_peaks(peaks: &[f32], bars: usize) -> Vec<f32> {
-    if bars == 0 || peaks.is_empty() {
-        return Vec::new();
-    }
-    if peaks.len() <= bars {
-        return peaks.to_vec();
-    }
-    (0..bars)
-        .map(|bar| {
-            let start = bar * peaks.len() / bars;
-            let end = ((bar + 1) * peaks.len() / bars).max(start + 1);
-            peaks[start..end].iter().copied().fold(0.0f32, f32::max)
-        })
-        .collect()
-}
-
-/// Height of the pad waveform band at rest (`h_6`) and the extra height the
-/// hover zoom adds to it.
-const WAVEFORM_ROW_REMS: f32 = 1.5;
-const WAVEFORM_GROW_REMS: f32 = 1.1;
-
-/// Critically damped spring behind the hover zoom: about a fifth of a second
-/// to settle, without a bounce that would outgrow the free space in the pad.
-const WAVEFORM_GROW_SPRING: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
-
-/// The pad waveform band.
-///
-/// `grow` scales the band from its resting size (0) to the hovered size (1),
-/// and `hover` is the position under the pointer: the bars up to it light up
-/// in the seek colour and a playhead marks the exact point a click would hit.
-fn waveform_band(
-    peaks: &[f32],
-    playing: bool,
-    progress: f32,
-    hover: Option<f32>,
-    grow: f32,
-    p: &'static Palette,
-) -> impl IntoElement {
-    let count = peaks.len();
-    let idle_alpha = if playing {
-        0.28 - 0.06 * grow
-    } else {
-        0.45 - 0.12 * grow
-    };
-    let preview_alpha = 0.55 + 0.45 * grow;
-    let height_scale = 1.0 + 0.62 * grow;
-    h_flex()
-        .relative()
-        .size_full()
-        .items_end()
-        .gap_1()
-        // Belt and braces: if the fitted count is ever off, clip instead of
-        // painting bars over the tile border and the next pad.
-        .overflow_x_hidden()
-        .children(peaks.iter().enumerate().map(move |(bar, peak)| {
-            let played = super::waveform_bar_filled(bar, count, progress);
-            let previewed =
-                hover.is_some_and(|ratio| super::waveform_bar_filled(bar, count, ratio));
-            let color = if playing && played {
-                p.signal
-            } else if previewed {
-                p.blue.opacity(preview_alpha)
-            } else {
-                p.cream_muted.opacity(idle_alpha)
-            };
-            div()
-                .flex_1()
-                .min_w(px(1.0))
-                .h(rems((0.2 + peak.clamp(0.0, 1.0) * 1.4) * height_scale))
-                .rounded_full()
-                .bg(color)
-        }))
-        .when_some(hover, move |this, ratio| {
-            this.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(ratio))
-                    .ml(px(-1.0))
-                    .w(px(2.0))
-                    .rounded_full()
-                    .bg(p.cream.opacity(0.45 + 0.55 * grow)),
-            )
-        })
-}
-
-/// A compact analog VU face. The scale, tick rails and both needles are painted
-/// as vectors so the visual stays crisp at every display scale.
-fn vu_meter(level_l: f32, level_r: f32) -> impl IntoElement {
-    let p = palette();
-    let l = normalize_peak(level_l);
-    let r = normalize_peak(level_r);
-    let tick_major = p.cream_muted.opacity(0.58);
-    let tick_minor = p.cream_muted.opacity(0.25);
-    let tick_hot = p.signal.opacity(0.75);
-    let arc = p.cream_muted.opacity(0.28);
-    let center_color = p.cream;
-    let needle_l = p.amber;
-    let needle_r = p.green;
-
-    canvas(
-        move |bounds, _, _| bounds,
-        move |bounds, _, window, cx| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let origin_x = f32::from(bounds.origin.x);
-            let origin_y = f32::from(bounds.origin.y);
-
-            // A shallow instrument arc with its pivot just below the visible face.
-            let pivot = point(px(origin_x + width * 0.5), px(origin_y + height * 0.91));
-            let radius = width.min(height * 1.6) * 0.43;
-            let start = 200.0_f32.to_radians();
-            let sweep = 140.0_f32.to_radians();
-            let at = |t: f32| {
-                let angle = start + sweep * t.clamp(0.0, 1.0);
-                point(
-                    px(origin_x + width * 0.5 + radius * angle.cos()),
-                    px(origin_y + height * 0.91 + radius * angle.sin()),
-                )
-            };
-
-            let mut arc_builder = PathBuilder::stroke(px(1.0));
-            for step in 0..=48 {
-                let point = at(step as f32 / 48.0);
-                if step == 0 {
-                    arc_builder.move_to(point);
-                } else {
-                    arc_builder.line_to(point);
-                }
-            }
-            if let Ok(path) = arc_builder.build() {
-                window.paint_path(path, arc);
-            }
-
-            let ticks = 41;
-            for index in 0..=ticks {
-                let t = index as f32 / ticks as f32;
-                let angle = start + sweep * t;
-                let outer = radius;
-                let inner = radius
-                    - if index % 5 == 0 { 10.0 } else { 5.0 }
-                    - if t > 0.88 { 2.0 } else { 0.0 };
-                let outer_point = point(
-                    px(origin_x + width * 0.5 + outer * angle.cos()),
-                    px(origin_y + height * 0.91 + outer * angle.sin()),
-                );
-                let inner_point = point(
-                    px(origin_x + width * 0.5 + inner * angle.cos()),
-                    px(origin_y + height * 0.91 + inner * angle.sin()),
-                );
-                let mut tick = PathBuilder::stroke(px(if index % 5 == 0 { 1.4 } else { 1.0 }));
-                tick.move_to(outer_point);
-                tick.line_to(inner_point);
-                if let Ok(path) = tick.build() {
-                    window.paint_path(
-                        path,
-                        if t > 0.88 {
-                            tick_hot
-                        } else if index % 5 == 0 {
-                            tick_major
-                        } else {
-                            tick_minor
-                        },
-                    );
-                }
-            }
-
-            let mut needle = |level: f32, color: Hsla, length: f32, width_px: f32| {
-                let angle = start + sweep * level.clamp(0.0, 1.0);
-                let end = point(
-                    px(origin_x + width * 0.5 + radius * length * angle.cos()),
-                    px(origin_y + height * 0.91 + radius * length * angle.sin()),
-                );
-                let mut path = PathBuilder::stroke(px(width_px));
-                path.move_to(pivot);
-                path.line_to(end);
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            };
-            needle(r, needle_r, 0.84, 1.4);
-            needle(l, needle_l, 0.94, 2.0);
-
-            window.paint_quad(quad(
-                gpui_kit::Bounds {
-                    origin: point(
-                        px(origin_x + width * 0.5 - 4.0),
-                        px(origin_y + height * 0.91 - 4.0),
+fn release_notes_body(body: &str) -> El {
+    let mut col_el = col().key("release-notes").w_full().gap(8.0).pb(8.0);
+    for (i, line) in release_note_lines(body).into_iter().enumerate() {
+        col_el = match line {
+            ReleaseNoteLine::Heading(value) => col_el.child(
+                el().key(format!("note-heading-{i}"))
+                    .w_full()
+                    .pt(4.0)
+                    .child(
+                        text(value)
+                            .key("heading")
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(p().ink_muted)
+                            .wrap(),
                     ),
-                    size: gpui_kit::size(px(8.0), px(8.0)),
-                },
-                cx.theme().radius_full(),
-                center_color,
-                px(0.0),
-                transparent_black(),
-                Default::default(),
-            ));
-        },
-    )
-    .w_full()
-    .h_32()
-}
-
-/// Diameter of the pointer reach around an EQ node, in px.
-const EQ_NODE_REACH: f32 = 18.0;
-
-/// Height of the pad EQ graph, in px.
-const EQ_GRAPH_HEIGHT: f32 = 116.0;
-
-/// Length of the sample window the EQ panel's live spectrum is computed
-/// from, in samples: about 43 ms at 48 kHz.
-const SPECTRUM_SIZE: usize = 2048;
-
-/// A spectrum bar at or below this decibel count reads as silence.
-const SPECTRUM_FLOOR_DB: f32 = -54.0;
-
-/// The pad equalizer panel shown under the pad's EQ button.
-///
-/// Five bell nodes sit on a log frequency axis. Dragging a node up or down
-/// raises or cuts that portion of the sound, dragging sideways moves the bell
-/// along the axis, and the scroll wheel sets how wide the bell is, the way a
-/// music editor's parametric EQ does.
-fn render_eq_panel(
-    id: SoundId,
-    bands: EqBands,
-    app: WeakEntity<SoundboardApp>,
-    bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
-    focus: Option<usize>,
-    dragging: bool,
-) -> AnyElement {
-    let p = palette();
-    let focus_band = focus
-        .and_then(|band| bands.get(band).copied())
-        .unwrap_or_else(|| default_eq_bands()[2]);
-
-    let graph = div()
-        .relative()
-        .w_full()
-        .h(px(EQ_GRAPH_HEIGHT))
-        .rounded(px(6.0))
-        .bg(p.meter_face)
-        .border_1()
-        .border_color(p.console_line)
-        .cursor(if dragging {
-            CursorStyle::ClosedHand
-        } else {
-            CursorStyle::PointingHand
-        })
-        .on_mouse_down(MouseButton::Left, {
-            let app = app.clone();
-            let bounds_cell = bounds_cell.clone();
-            move |event: &MouseDownEvent, _, cx| {
-                let Some(bounds) = bounds_cell.get() else {
-                    return;
-                };
-                let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
-                let Some(band) = eq_node_at(&bands, x, f32::from(bounds.size.width)) else {
-                    return;
-                };
-                let _ = app.update(cx, |this, cx| this.begin_eq_drag(id, band, cx));
-            }
-        })
-        .on_mouse_move({
-            let app = app.clone();
-            let bounds_cell = bounds_cell.clone();
-            move |event: &MouseMoveEvent, _, cx| {
-                let Some(bounds) = bounds_cell.get() else {
-                    return;
-                };
-                let width = f32::from(bounds.size.width);
-                let height = f32::from(bounds.size.height);
-                let dragging = app
-                    .upgrade()
-                    .is_some_and(|view| view.read(cx).eq_drag.is_some_and(|d| d.sound_id == id));
-                if dragging && event.pressed_button == Some(MouseButton::Left) {
-                    let x = (f32::from(event.position.x) - f32::from(bounds.origin.x))
-                        .clamp(0.0, width);
-                    let y = (f32::from(event.position.y) - f32::from(bounds.origin.y))
-                        .clamp(0.0, height);
-                    let _ = app.update(cx, |this, cx| {
-                        this.update_sound_eq_drag(
-                            eq_x_to_freq(x, width),
-                            eq_y_to_gain(y, height),
-                            cx,
-                        )
-                    });
-                } else {
-                    let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
-                    let _ = app.update(cx, |this, cx| {
-                        this.set_eq_hover(eq_node_at(&bands, x, width), cx)
-                    });
-                }
-            }
-        })
-        .on_mouse_up(MouseButton::Left, {
-            let app = app.clone();
-            move |_, _, cx| {
-                let _ = app.update(cx, |this, cx| this.end_eq_drag(cx));
-            }
-        })
-        .on_scroll({
-            let app = app.clone();
-            let bounds_cell = bounds_cell.clone();
-            move |event: &ScrollEvent, _, cx| {
-                let Some(bounds) = bounds_cell.get() else {
-                    return;
-                };
-                // A wheel notch reports ~3 lines or ~40 px: both should widen
-                // the bell by a clearly audible step, not a crawl.
-                let steps = match event.delta {
-                    ScrollDelta::Lines(delta) => delta.x + delta.y,
-                    ScrollDelta::Pixels(delta) => (f32::from(delta.x) + f32::from(delta.y)) / 40.0,
-                };
-                if steps.abs() < f32::EPSILON {
-                    return;
-                }
-                let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
-                let Some(band) = eq_node_at(&bands, x, f32::from(bounds.size.width)) else {
-                    return;
-                };
-                let _ = app.update(cx, |this, cx| {
-                    this.adjust_sound_eq_width(id, band, steps, cx)
-                });
-            }
-        })
-        .child(
-            canvas(
-                move |_, _, _| {},
-                {
-                    let app = app.clone();
-                    move |bounds, _, window, cx| {
-                        bounds_cell.set(Some(bounds));
-                        paint_eq_graph(
-                            id, &bands, bounds, focus, dragging, &app, window, cx, p,
-                        );
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
-
-    let readout_color = if focus_band.is_active() { p.amber } else { p.cream_muted };
-    v_flex()
-        .w(px(300.0))
-        .gap_2()
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(p.cream_muted)
-                        .child("PAD EQ"),
-                )
-                .child(
-                    Button::new(("pad-eq-reset", id))
-                        .ghost()
-                        .small()
-                        .px_1()
-                        .tab_stop(false)
-                        .icon(Icon::new(AppIcon::RotateCcw).size_3())
-                        .accessibility_label("Reset the equalizer")
-                        .tooltip("Reset")
-                        .on_click({
-                            let app = app.clone();
-                            move |_, _, cx| {
-                                let _ =
-                                    app.update(cx, |this, cx| this.reset_sound_eq(id, cx));
-                            }
-                        }),
-                ),
-        )
-        .child(graph)
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .font_family(MONO_FONT)
-                .text_xs()
-                .child(
-                    div().text_color(readout_color).child(format!(
-                        "{} · {} · Q {:.1}",
-                        format_eq_frequency(focus_band.freq),
-                        format_eq_gain(focus_band.gain_db),
-                        focus_band.q
-                    )),
-                )
-                .child(div().text_color(p.cream_muted.opacity(0.8)).child("drag · scroll")),
-        )
-        .into_any_element()
-}
-
-/// Draw the EQ graph: the grid, the response curve of the bells in series and
-/// the draggable nodes. While a node is being dragged the graph also listens
-/// window-wide, so the drag keeps working when the pointer leaves the panel.
-fn paint_eq_graph(
-    id: SoundId,
-    bands: &EqBands,
-    bounds: Bounds<Pixels>,
-    focus: Option<usize>,
-    dragging: bool,
-    app: &WeakEntity<SoundboardApp>,
-    window: &mut Window,
-    cx: &mut App,
-    p: &Palette,
-) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let origin_x = f32::from(bounds.origin.x);
-    let origin_y = f32::from(bounds.origin.y);
-
-    paint_eq_spectrum(id, app, cx, bounds, window, p);
-
-    if dragging {
-        let app_move = app.clone();
-        let app_up = app.clone();
-        let graph_bounds = bounds;
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-            if phase.bubble() && event.pressed_button == Some(MouseButton::Left) {
-                let width = f32::from(graph_bounds.size.width);
-                let height = f32::from(graph_bounds.size.height);
-                let x = (f32::from(event.position.x) - f32::from(graph_bounds.origin.x))
-                    .clamp(0.0, width);
-                let y = (f32::from(event.position.y) - f32::from(graph_bounds.origin.y))
-                    .clamp(0.0, height);
-                let _ = app_move.update(cx, |this, cx| {
-                    this.update_sound_eq_drag(eq_x_to_freq(x, width), eq_y_to_gain(y, height), cx)
-                });
-            }
-        });
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-            if phase.bubble() && event.button == MouseButton::Left {
-                let _ = app_up.update(cx, |this, cx| this.end_eq_drag(cx));
-            }
-        });
-    }
-
-    // ±6 dB guides, then the 0 dB line they sit around.
-    for gain in [6.0, -6.0] {
-        let y = origin_y + eq_gain_to_y(gain, height);
-        window.paint_quad(quad(
-            Bounds::new(point(px(origin_x), px(y - 0.5)), size(px(width), px(1.0))),
-            px(0.0),
-            p.cream_muted.opacity(0.10),
-            px(0.0),
-            transparent_black(),
-            Default::default(),
-        ));
-    }
-    let mid_y = origin_y + eq_gain_to_y(0.0, height);
-    window.paint_quad(quad(
-        Bounds::new(point(px(origin_x), px(mid_y - 0.5)), size(px(width), px(1.0))),
-        px(0.0),
-        p.cream_muted.opacity(0.30),
-        px(0.0),
-        transparent_black(),
-        Default::default(),
-    ));
-
-    // A faint guide under every node shows where its bell sits.
-    for band in bands {
-        let x = origin_x + eq_freq_to_x(band.freq, width);
-        window.paint_quad(quad(
-            Bounds::new(point(px(x - 0.5), px(origin_y)), size(px(1.0), px(height))),
-            px(0.0),
-            p.cream_muted.opacity(0.10),
-            px(0.0),
-            transparent_black(),
-            Default::default(),
-        ));
-    }
-
-    // The combined response of the bells, sampled twice per pixel.
-    let mut curve = PathBuilder::stroke(px(1.6));
-    let mut step = 0.0f32;
-    while step <= width {
-        let freq = eq_x_to_freq(step, width);
-        let db = eq_response_db(bands, freq);
-        let y = eq_gain_to_y(db, height).clamp(1.0, height - 1.0);
-        let sample = point(px(origin_x + step), px(origin_y + y));
-        if step == 0.0 {
-            curve.move_to(sample);
-        } else {
-            curve.line_to(sample);
-        }
-        step += 2.0;
-    }
-    let flat = bands.iter().all(|band| !band.is_active());
-    if let Ok(path) = curve.build() {
-        window.paint_path(path, if flat { p.cream_muted.opacity(0.6) } else { p.blue });
-    }
-
-    for (index, band) in bands.iter().enumerate() {
-        let x = origin_x + eq_freq_to_x(band.freq, width);
-        let y = origin_y + eq_gain_to_y(band.gain_db, height);
-        let focused = focus == Some(index);
-        let diameter = if focused { 14.0 } else { 10.0 };
-        if focused {
-            let ring = diameter + 8.0;
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(x - ring / 2.0), px(y - ring / 2.0)),
-                    size(px(ring), px(ring)),
-                ),
-                px(ring / 2.0),
-                if dragging { p.blue.opacity(0.25) } else { p.blue.opacity(0.15) },
-                px(0.0),
-                transparent_black(),
-                Default::default(),
-            ));
-        }
-        window.paint_quad(quad(
-            Bounds::new(
-                point(px(x - diameter / 2.0), px(y - diameter / 2.0)),
-                size(px(diameter), px(diameter)),
             ),
-            px(diameter / 2.0),
-            if band.is_active() { p.amber } else { p.cream.opacity(0.85) },
-            px(1.5),
-            p.meter_face,
-            Default::default(),
-        ));
+            ReleaseNoteLine::Bullet(value) => col_el.child(
+                row()
+                    .key(format!("note-bullet-{i}"))
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(
+                        text("•")
+                            .key("bullet-dot")
+                            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                            .color(p().ink_muted),
+                    )
+                    .child(
+                        text(value)
+                            .key("bullet-text")
+                            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                            .color(p().ink)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+            ReleaseNoteLine::Text(value) => col_el.child(
+                text(value)
+                    .key(format!("note-text-{i}"))
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .color(p().ink)
+                    .w_full()
+                    .wrap(),
+            ),
+        };
     }
+    col_el
 }
 
-/// Draw the pad's live spectrum behind the EQ nodes.
-///
-/// The mixer keeps a rolling window of each pad's rendered samples, post-EQ:
-/// a short FFT turns it into magnitudes and one translucent bar is painted
-/// for every few pixels of the log frequency axis, so the bells are aimed at
-/// what is actually sounding.
-fn paint_eq_spectrum(
-    id: SoundId,
-    app: &WeakEntity<SoundboardApp>,
-    cx: &mut App,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    p: &Palette,
-) {
-    let Some((samples, rate)) = app
-        .upgrade()
-        .and_then(|view| view.read(cx).audio.spectrum_capture(id))
-        .filter(|(samples, _)| samples.len() >= SPECTRUM_SIZE)
-    else {
+fn render_update_toast(s: &SoundboardApp, k: &Kit) -> Option<El> {
+    let update = s.available_update.as_ref()?;
+    if s.update_dismissed {
+        return None;
+    }
+    let downloading = s.update_downloading;
+    let mut toast = Toast::new(
+        "update-toast",
+        format!("SimpleSoundboard v{} is now available", update.version),
+    )
+    .description(if downloading {
+        "Downloading the setup… The app will close and reopen automatically.".to_string()
+    } else {
+        format!(
+            "You are on v{}. Download and install the update automatically.",
+            crate::update::CURRENT_VERSION
+        )
+    })
+    .wrap_title(true)
+    .icon(k, &ic::DOWNLOAD)
+    .width(404.0);
+    if !downloading {
+        toast = toast.on_close(|s: &mut SoundboardApp| s.dismiss_update());
+    }
+    if let Some(error) = &s.update_error {
+        toast = toast.child(
+            Callout::danger()
+                .description(error.clone())
+                .build(k)
+                .key("toast-error"),
+        );
+    }
+    let card = toast.child(
+        row()
+            .key("toast-actions")
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(small_button(
+                k,
+                "See changes",
+                false,
+                !downloading,
+                |s, _| {
+                    s.show_release_notes();
+                },
+            ))
+            .child(
+                Button::new(if downloading {
+                    "Downloading…"
+                } else {
+                    "Update now"
+                })
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(downloading)
+                .on_press(|s: &mut SoundboardApp, _: &mut Tx| s.install_update())
+                .build(k)
+                .key("toast-install"),
+            ),
+    );
+    Some(
+        el().key("update-toast-anchor")
+            .pin(None, None, Some(24.0), Some(TRANSPORT_H + 16.0))
+            .child(card.build(k)),
+    )
+}
+
+fn render_shortcut_capture(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) {
+    let Some(target) = s.shortcut_target else {
         return;
     };
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let origin_x = f32::from(bounds.origin.x);
-    let origin_y = f32::from(bounds.origin.y);
-    let start = samples.len() - SPECTRUM_SIZE;
-    let mags = spectrum_magnitudes(&samples[start..]);
-    let bin_hz = rate as f32 / SPECTRUM_SIZE as f32;
-    let last_bin = mags.len().saturating_sub(1);
-
-    let bar_px = 4.0;
-    let mut x = 0.0f32;
-    while x < width {
-        let hi_x = (x + bar_px).min(width);
-        let lo = eq_x_to_freq(x, width);
-        let hi = eq_x_to_freq(hi_x, width);
-        let first = (lo / bin_hz).floor().max(1.0) as usize;
-        let last = ((hi / bin_hz).ceil() as usize).min(last_bin);
-        let mut db = SPECTRUM_FLOOR_DB;
-        for bin in first..=last {
-            db = db.max(mags[bin]);
-        }
-        if db > SPECTRUM_FLOOR_DB + 0.5 {
-            let t = ((db - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB).clamp(0.0, 1.0);
-            let bar_h = t * height;
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(origin_x + x), px(origin_y + height - bar_h)),
-                    size(px(bar_px - 1.0), px(bar_h)),
-                ),
-                px(0.0),
-                p.blue.opacity(0.16),
-                px(0.0),
-                transparent_black(),
-                Default::default(),
-            ));
-        }
-        x += bar_px;
-    }
-}
-
-/// Magnitudes of a short window in dB per FFT bin, normalized so a
-/// full-scale sine peaks at 0 dB. A Hann window limits the leakage between
-/// neighbouring bins.
-fn spectrum_magnitudes(samples: &[f32]) -> Vec<f32> {
-    let n = samples.len();
-    if n < 2 {
-        return Vec::new();
-    }
-    let mut real: Vec<f32> = samples
-        .iter()
-        .enumerate()
-        .map(|(index, sample)| {
-            let w = 0.5 - 0.5 * (std::f32::consts::TAU * index as f32 / n as f32).cos();
-            sample * w
-        })
-        .collect();
-    let mut imag = vec![0.0f32; n];
-    fft_in_place(&mut real, &mut imag);
-    // A Hann window halves the amplitude: a full-scale sine lands on n/4.
-    let scale = n as f32 / 4.0;
-    real.iter()
-        .zip(imag)
-        .map(|(re, im)| {
-            let mag = (re * re + im * im).sqrt() / scale;
-            20.0 * mag.max(1e-6).log10()
-        })
-        .collect()
-}
-
-/// In-place radix-2 FFT over separate real and imaginary parts.
-fn fft_in_place(real: &mut [f32], imag: &mut [f32]) {
-    let n = real.len();
-    debug_assert!(n.is_power_of_two());
-    if n < 2 {
+    let Some(sound) = s.sounds.iter().find(|sound| sound.id == target) else {
         return;
+    };
+    let title = sound.title.clone();
+    // The keystrokes themselves are still consumed by the app-level capture
+    // hook (`on_key_capture`), which runs ahead of the dialog's focus trap;
+    // the dialog owns the modal surface, scrim and Escape/outside dismissal.
+    let mut dialog = Dialog::new(
+        "shortcut-capture",
+        format!("Press the shortcut for “{title}”"),
+    )
+    .open(true)
+    .modal(true)
+    .fit()
+    .width(480.0)
+    .description("Ctrl or Alt + key, or F1–F12 · Esc to cancel")
+    .click_outside(true)
+    .close_button(false)
+    .on_close_tx(|s: &mut SoundboardApp, _: &mut Tx| s.cancel_shortcut_capture())
+    .footer(
+        row().key("shortcut-actions").w_full().justify_end().child(
+            small_button(k, "Cancel", false, true, |s, _| {
+                s.cancel_shortcut_capture();
+            })
+            .key("shortcut-cancel"),
+        ),
+    );
+    if let Some(error) = &s.shortcut_error {
+        dialog = dialog.child(
+            Callout::danger()
+                .description(error.clone())
+                .build(k)
+                .key("shortcut-error"),
+        );
     }
-    // Bit-reversal permutation first, then the butterfly stages.
-    let mut rev = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while rev & bit != 0 {
-            rev ^= bit;
-            bit >>= 1;
-        }
-        rev |= bit;
-        if i < rev {
-            real.swap(i, rev);
-            imag.swap(i, rev);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let angle = -std::f32::consts::TAU / len as f32;
-        let twiddle = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let mut weight = (1.0f32, 0.0f32);
-            for k in 0..len / 2 {
-                let even = start + k;
-                let odd = even + len / 2;
-                let (wr, wi) = weight;
-                let tr = real[odd] * wr - imag[odd] * wi;
-                let ti = real[odd] * wi + imag[odd] * wr;
-                real[odd] = real[even] - tr;
-                imag[odd] = imag[even] - ti;
-                real[even] += tr;
-                imag[even] += ti;
-                weight = (
-                    weight.0 * twiddle.0 - weight.1 * twiddle.1,
-                    weight.0 * twiddle.1 + weight.1 * twiddle.0,
-                );
-            }
-        }
-        len <<= 1;
-    }
+    dialog.build(k, layer);
 }
 
-/// Horizontal position of a node on the log frequency axis.
-fn eq_freq_to_x(freq: f32, width: f32) -> f32 {
-    let lo = EQ_MIN_FREQ.log10();
-    let hi = EQ_MAX_FREQ.log10();
-    let span = (hi - lo).max(f32::EPSILON);
-    let t = (freq.clamp(EQ_MIN_FREQ, EQ_MAX_FREQ).log10() - lo) / span;
-    t * width.max(1.0)
+fn render_pad_menu(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let menu = s.menu?;
+    let sound = s.sounds.iter().find(|sound| sound.id == menu.sound_id)?;
+    let renaming = s.rename_target.is_some();
+    let trim_open = s.trim_target.is_some();
+    let has_shortcut = sound.shortcut.is_some();
+    let id = menu.sound_id;
+    let set_label: &'static str = if has_shortcut {
+        "Change shortcut…"
+    } else {
+        "Set shortcut…"
+    };
+    // The tiles own the secondary press and store it in `s.menu`; the kit
+    // context menu anchors (and flips inside the viewport) from that point
+    // itself. The trigger it returns is a placeholder we park out of flow —
+    // the pads are the real surface it opens over.
+    let trigger = el().key("pad-menu-trigger").size(1.0, 1.0);
+    let trigger = context_menu("pad", trigger, Some(menu.point))
+        .on_close(|s: &mut SoundboardApp| s.menu = None)
+        .item(
+            MenuItem::new(set_label)
+                .key("menu-set-shortcut")
+                .icon(&ic::KEYBOARD)
+                .disabled(trim_open || renaming)
+                .on_select(move |s: &mut SoundboardApp| {
+                    s.menu = None;
+                    s.begin_shortcut_capture(id);
+                }),
+        )
+        .item(
+            MenuItem::new("Clear shortcut")
+                .key("menu-clear-shortcut")
+                .disabled(!has_shortcut || trim_open || renaming)
+                .on_select(move |s: &mut SoundboardApp| {
+                    s.menu = None;
+                    s.clear_shortcut(id);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Rename")
+                .key("menu-rename")
+                .icon(&ic::EDIT)
+                .disabled(trim_open)
+                .on_select(move |s: &mut SoundboardApp| {
+                    s.menu = None;
+                    s.begin_rename(id);
+                }),
+        )
+        .item(
+            MenuItem::new("Trim")
+                .key("menu-trim")
+                .icon(&theme::icons::SCISSORS)
+                .disabled(!sound.is_ready())
+                .on_select(move |s: &mut SoundboardApp| {
+                    s.menu = None;
+                    s.open_trim_for(id);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Delete")
+                .key("menu-delete")
+                .icon(&ic::TRASH)
+                .danger(true)
+                .on_select(move |s: &mut SoundboardApp| {
+                    s.menu = None;
+                    s.remove_sound(id);
+                }),
+        )
+        .build(k, layer);
+    Some(trigger.absolute(0.0, 0.0))
 }
 
-/// Frequency under a horizontal position, the inverse of [`eq_freq_to_x`].
-fn eq_x_to_freq(x: f32, width: f32) -> f32 {
-    let span = (EQ_MAX_FREQ.log10() - EQ_MIN_FREQ.log10()).max(f32::EPSILON);
-    let t = (x / width.max(1.0)).clamp(0.0, 1.0);
-    10f32.powf(EQ_MIN_FREQ.log10() + span * t)
-}
-
-/// Vertical position of a gain: the top of the graph is the full boost.
-fn eq_gain_to_y(gain_db: f32, height: f32) -> f32 {
-    let span = EQ_MAX_GAIN_DB - EQ_MIN_GAIN_DB;
-    let t = (gain_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB) - EQ_MIN_GAIN_DB) / span.max(f32::EPSILON);
-    (1.0 - t) * height.max(1.0)
-}
-
-/// Gain under a vertical position, the inverse of [`eq_gain_to_y`].
-fn eq_y_to_gain(y: f32, height: f32) -> f32 {
-    let span = EQ_MAX_GAIN_DB - EQ_MIN_GAIN_DB;
-    let t = (y / height.max(1.0)).clamp(0.0, 1.0);
-    EQ_MAX_GAIN_DB - span * t
-}
-
-/// The node whose handle sits within [`EQ_NODE_REACH`] of `x`, nearest first.
-fn eq_node_at(bands: &EqBands, x: f32, width: f32) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
-    for (index, band) in bands.iter().enumerate() {
-        let distance = (x - eq_freq_to_x(band.freq, width)).abs();
-        if distance <= EQ_NODE_REACH && best.is_none_or(|(_, closest)| distance < closest) {
-            best = Some((index, distance));
-        }
-    }
-    best.map(|(index, _)| index)
-}
-
-/// Combined magnitude of the bells at `freq`, in dB, for the panel curve.
-///
-/// The graph is a picture, not the mixer: a nominal 48 kHz rate keeps the
-/// biquad maths deterministic across output devices.
-fn eq_response_db(bands: &EqBands, freq: f32) -> f32 {
-    const NOMINAL_RATE: f32 = 48_000.0;
-    let mut total = 0.0f32;
-    for band in bands {
-        if band.is_active() {
-            total += peaking_response_db(band, freq, NOMINAL_RATE);
-        }
-    }
-    total.clamp(EQ_MIN_GAIN_DB - 6.0, EQ_MAX_GAIN_DB + 6.0)
-}
-
-/// Magnitude of one peaking biquad at `freq`, in dB.
-fn peaking_response_db(band: &EqBand, freq: f32, sample_rate: f32) -> f32 {
-    let omega0 = std::f32::consts::TAU * band.freq / sample_rate;
-    let alpha = omega0.sin() / (2.0 * band.q);
-    let a = 10f32.powf(band.gain_db / 40.0);
-    let cos0 = omega0.cos();
-    let a0 = 1.0 + alpha / a;
-    let b0 = (1.0 + alpha * a) / a0;
-    let b1 = (-2.0 * cos0) / a0;
-    let b2 = (1.0 - alpha * a) / a0;
-    let a1 = (-2.0 * cos0) / a0;
-    let a2 = (1.0 - alpha / a) / a0;
-
-    let omega = std::f32::consts::TAU * freq / sample_rate;
-    let cos = omega.cos();
-    let sin = -omega.sin();
-    let cos2 = cos * cos - sin * sin;
-    let sin2 = 2.0 * cos * sin;
-    let num_r = b0 + b1 * cos + b2 * cos2;
-    let num_i = b1 * sin + b2 * sin2;
-    let den_r = 1.0 + a1 * cos + a2 * cos2;
-    let den_i = a1 * sin + a2 * sin2;
-    10.0 * ((num_r * num_r + num_i * num_i) / (den_r * den_r + den_i * den_i)).log10()
+fn render_notification(s: &SoundboardApp, k: &Kit) -> Option<El> {
+    let (message, _) = s.toast.as_ref()?;
+    Some(
+        el().key("notification-anchor")
+            .pin(None, Some(76.0), Some(24.0), None)
+            .child(
+                Toast::new("notification", message.clone())
+                    .wrap_title(true)
+                    .icon(k, &ic::CIRCLE_CHECK)
+                    .build(k),
+            ),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SPECTRUM_FLOOR_DB, SPECTRUM_SIZE, WAVEFORM_BAR_GAP, WAVEFORM_BAR_MIN_WIDTH,
-        WAVEFORM_INSET_X, fit_peaks, peak_bars, spectrum_magnitudes, waveform_bar_capacity,
+        ReleaseNoteLine, fit_peaks, peak_bars, placeholder_waveform, release_note_lines,
+        waveform_bar_capacity,
     };
 
     #[test]
-    fn the_spectrum_finds_the_bin_of_a_sine_tone() {
-        let rate = 48_000.0f32;
-        let samples: Vec<f32> = (0..SPECTRUM_SIZE)
-            .map(|index| (std::f32::consts::TAU * 1_000.0 * index as f32 / rate).sin())
-            .collect();
-        let mags = spectrum_magnitudes(&samples);
-        let expected = 1_000.0 / (rate / SPECTRUM_SIZE as f32);
-        let (bin, db) = mags[..SPECTRUM_SIZE / 2]
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(bin, db)| (bin, *db))
-            .expect("half the bins always exist");
-        assert!(
-            (bin as f32 - expected).abs() < 2.0,
-            "the peak bin {bin} should sit near {expected}"
+    fn release_notes_split_headings_bullets_and_text() {
+        let body = "# What's new\n\n- **Bold** item\nplain `code` line\n---\n* second\n";
+        let lines = release_note_lines(body);
+        assert_eq!(
+            lines,
+            vec![
+                ReleaseNoteLine::Heading("What's new".into()),
+                ReleaseNoteLine::Bullet("Bold item".into()),
+                ReleaseNoteLine::Text("plain code line".into()),
+                ReleaseNoteLine::Bullet("second".into()),
+            ]
         );
-        assert!(
-            (-2.0..=0.5).contains(&db),
-            "a full-scale sine reads near 0 dB, got {db}"
-        );
-    }
-
-    #[test]
-    fn silence_reads_below_the_spectrum_floor() {
-        let mags = spectrum_magnitudes(&vec![0.0f32; SPECTRUM_SIZE]);
-        assert!(
-            mags.iter().all(|db| *db < SPECTRUM_FLOOR_DB + 0.5),
-            "silence must not paint spectrum bars"
-        );
-    }
-
-    #[test]
-    fn narrow_pads_fit_the_waveform_inside_the_tile() {
-        // 16rem is the narrowest pad the library lays out.
-        let tile_width = 16.0 * 16.0;
-        let bars = waveform_bar_capacity(tile_width);
-        let used = bars as f32 * WAVEFORM_BAR_MIN_WIDTH + (bars - 1) as f32 * WAVEFORM_BAR_GAP;
-        let available = tile_width - WAVEFORM_INSET_X;
-        assert!(bars > 0);
-        assert!(used <= available, "{used} > {available} with {bars} bars");
-    }
-
-    #[test]
-    fn wide_pads_have_room_for_every_bar() {
-        assert!(waveform_bar_capacity(600.0) >= 48);
     }
 
     #[test]
     fn fit_peaks_pools_neighbours_and_keeps_the_loudest() {
-        let fitted = fit_peaks(&[0.1, 0.9, 0.2, 0.8], 2);
-        assert_eq!(fitted.len(), 2);
-        assert!((fitted[0] - 0.9).abs() < 1e-6);
-        assert!((fitted[1] - 0.8).abs() < 1e-6);
+        assert_eq!(fit_peaks(&[], 4), Vec::<f32>::new());
+        assert_eq!(fit_peaks(&[0.5], 0), Vec::<f32>::new());
+        assert_eq!(fit_peaks(&[0.1, 0.2], 4), vec![0.1, 0.2]);
+        assert_eq!(fit_peaks(&[0.1, 0.9, 0.2, 0.3], 2), vec![0.9, 0.3]);
+    }
 
-        // Nothing to reduce: the envelope is returned untouched.
-        assert_eq!(fit_peaks(&[0.1, 0.2], 8), vec![0.1, 0.2]);
-        assert!(fit_peaks(&[], 8).is_empty());
+    #[test]
+    fn narrow_pads_fit_the_waveform_inside_the_tile() {
+        assert_eq!(waveform_bar_capacity(256.0), 45);
+        assert!(waveform_bar_capacity(600.0) >= 48);
+        assert_eq!(waveform_bar_capacity(10.0), 1);
+    }
+
+    #[test]
+    fn wide_pads_have_room_for_every_bar() {
+        // Fewer source peaks than the capacity: kept as-is, one bar each.
+        let peaks = fit_peaks(&placeholder_waveform(), waveform_bar_capacity(800.0));
+        assert_eq!(peaks.len(), placeholder_waveform().len());
+        assert!(waveform_bar_capacity(800.0) >= 48);
     }
 
     #[test]
     fn trim_peaks_only_read_the_visible_slice() {
-        let mut samples = Vec::new();
-        for frame in 0..100 {
-            let value = if frame < 50 { 0.8 } else { 0.0 };
-            samples.push(value);
-            samples.push(value);
+        // Interleaved stereo: 100 frames, loud (1.0) everywhere.
+        let samples = [1.0f32, 1.0].repeat(100);
+        let peaks = peak_bars(&samples, 10, 0.25, 0.75);
+        assert_eq!(peaks.len(), 10);
+        assert!(peaks.iter().all(|peak| (*peak - 1.0).abs() < 0.001));
+        // A silent first half reads silent in the first slice.
+        let mut samples = [1.0f32, 1.0].repeat(100);
+        for sample in &mut samples[..100] {
+            *sample = 0.0;
         }
+        let peaks = peak_bars(&samples, 4, 0.0, 0.5);
+        assert!(peaks.iter().all(|peak| *peak == 0.0));
+        // The empty slice at the very end yields nothing.
+        assert!(peak_bars(&samples, 4, 1.0, 1.0).is_empty());
+    }
 
-        let loud = peak_bars(&samples, 16, 0.0, 0.5);
-        let silent = peak_bars(&samples, 16, 0.5, 1.0);
-        assert_eq!(loud.len(), 16);
-        assert_eq!(silent.len(), 16);
-        assert!(loud.iter().all(|peak| *peak > 0.0));
-        assert!(silent.iter().all(|peak| *peak == 0.0));
+    use crate::app::SoundboardApp;
+    use crate::audio::DecodedSound;
+    use crate::model::Sound;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
-        // A slice at the extreme end never panics.
-        assert_eq!(peak_bars(&samples, 16, 1.0, 1.0).len(), 0);
+    fn tone() -> DecodedSound {
+        let frames = 48_000 * 2;
+        DecodedSound {
+            samples: Arc::from(vec![0.25f32; frames * 2].into_boxed_slice()),
+            sample_rate: 48_000,
+            duration: 2.0,
+            waveform: Arc::from(vec![0.5f32; 48].into_boxed_slice()),
+        }
+    }
+
+    /// Point APPDATA at a scratch directory once per test process, so the
+    /// save paths exercised by playback/edits never touch a real profile.
+    fn test_appdata() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let root = std::env::temp_dir().join("simple-soundboard-appdata-test");
+            // SAFETY: set once, before any test_app() construction, and only
+            // ever to this scratch root.
+            unsafe {
+                std::env::set_var("APPDATA", &root);
+            }
+        });
+    }
+
+    fn test_app() -> SoundboardApp {
+        test_appdata();
+        let mut app = SoundboardApp::for_test();
+        for (index, title) in ["Air horn", "Second pad"].iter().enumerate() {
+            let mut sound = Sound::with_id(
+                100 + index as u64,
+                PathBuf::from(format!("clip{index}.mp3")),
+                1.0,
+            );
+            sound.title = (*title).to_string();
+            sound.set_source(Arc::new(tone()));
+            app.sounds.push(sound);
+        }
+        app.selected_id = Some(100);
+        // Pretend a device is chosen so playback paths run without hardware.
+        app.output_device = Some("Test output".into());
+        app
+    }
+
+    fn runtime(app: SoundboardApp) -> Runtime<SoundboardApp> {
+        let mut rt = Runtime::new(
+            app,
+            super::super::view,
+            (1280.0, 860.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn rect(rt: &Runtime<SoundboardApp>, key: &str) -> [f32; 4] {
+        rt.presented(key)
+            .unwrap_or_else(|| panic!("no element {key}"))
+            .0
+    }
+
+    fn tap(rt: &mut Runtime<SoundboardApp>, x: f32, y: f32) {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn tapping_a_pad_puts_it_on_air() {
+        let mut rt = runtime(test_app());
+        let tile = rect(&rt, "tile-100");
+        tap(&mut rt, tile[0] + 30.0, tile[1] + 120.0);
+        rt.frame(0.0);
+        let transport = rt.state.transport.as_ref().expect("on air");
+        assert_eq!(transport.sound_id, 100);
+        assert_eq!(rt.state.selected_id, Some(100));
+    }
+
+    #[test]
+    fn clicking_the_waveform_seeks_the_clip_on_air() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.play_sound(100));
+        rt.frame(0.0);
+        assert!(rt.state.transport.is_some());
+        let wave = rect(&rt, "waveform-100");
+        tap(&mut rt, wave[0] + wave[2] * 0.75, wave[1] + wave[3] * 0.5);
+        rt.frame(0.0);
+        let position = rt.state.transport.as_ref().expect("still on air").position;
+        assert!(position > 1.0, "seek to ~1.5s of 2s, got {position}");
+    }
+
+    #[test]
+    fn trim_editor_drags_its_handles() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.open_trim_for(100));
+        for i in 0..5 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert_eq!(rt.state.trim_target, Some(100));
+        let wave = rect(&rt, "trim-waveform");
+        let start_x = wave[0] + 6.0;
+        let y = wave[1] + wave[3] * 0.5;
+        rt.pointer_down(start_x, y);
+        rt.pointer_move(wave[0] + wave[2] * 0.3, y);
+        rt.pointer_up(wave[0] + wave[2] * 0.3, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.trim_start_pct > 5.0,
+            "start handle moved, got {}",
+            rt.state.trim_start_pct
+        );
+    }
+
+    #[test]
+    fn trim_wheel_zooms_with_ctrl_and_pans_without() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.open_trim_for(100));
+        for i in 0..5 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let wave = rect(&rt, "trim-waveform");
+        let (cx, cy) = (wave[0] + wave[2] / 2.0, wave[1] + wave[3] / 2.0);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(cx, cy).mods(Mods {
+            ctrl: true,
+            ..Mods::default()
+        }));
+        rt.frame(0.0);
+        let span = rt.state.trim_view_span_pct();
+        assert!(span < 99.0, "ctrl+wheel zoomed in, span {span}");
+        let start = rt.state.trim_view_start_pct;
+        rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).at(cx, cy));
+        rt.frame(0.0);
+        assert!(
+            rt.state.trim_view_start_pct > start,
+            "plain wheel panned forward: {} -> {}",
+            start,
+            rt.state.trim_view_start_pct
+        );
+    }
+
+    #[test]
+    fn reorder_drag_moves_the_pad() {
+        let mut rt = runtime(test_app());
+        let first = rect(&rt, "tile-100");
+        let second = rect(&rt, "tile-101");
+        let handle = rect(&rt, "drag-handle");
+        let (hx, hy) = (handle[0] + handle[2] / 2.0, handle[1] + handle[3] / 2.0);
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(second[0] + second[2] * 0.5, second[1] + second[3] * 0.5);
+        rt.frame(0.0);
+        // The ghost rides the overlay layer during the drag, above the pads.
+        let ghost = rect(&rt, "drag-ghost");
+        assert!(
+            ghost[0] >= 0.0 && ghost[1] >= 0.0,
+            "ghost stays inside the window: {ghost:?}"
+        );
+        rt.pointer_up(second[0] + second[2] * 0.5, second[1] + second[3] * 0.5);
+        rt.frame(0.0);
+        assert_eq!(rt.state.sounds[0].id, 101, "second pad moved first");
+        assert_eq!(rt.state.sounds[1].id, 100);
+        let _ = first;
+    }
+
+    #[test]
+    fn side_rails_change_the_page() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.page_size = super::super::PageSize::Fixed(1));
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        // One pad per page: the rails flank the grid, the old footer is gone.
+        // `find` (unlike `presented`) ignores elements on their way out.
+        assert!(rt.find("page-prev").is_some());
+        assert!(rt.find("page-next").is_some());
+        assert!(rt.find("page-label").is_some());
+        assert!(rt.find("showing").is_none());
+        assert!(rt.find("pagination").is_none());
+        assert!(rt.find("tile-100").is_some());
+        assert!(rt.find("tile-101").is_none());
+        let next = rect(&rt, "page-next");
+        tap(&mut rt, next[0] + next[2] / 2.0, next[1] + next[3] / 2.0);
+        assert_eq!(rt.state.page, 1);
+        assert!(rt.find("tile-101").is_some());
+        let prev = rect(&rt, "page-prev");
+        tap(&mut rt, prev[0] + prev[2] / 2.0, prev[1] + prev[3] / 2.0);
+        assert_eq!(rt.state.page, 0);
+        assert!(rt.find("tile-100").is_some());
+    }
+
+    #[test]
+    fn infinite_page_size_shows_every_pad_without_rails() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.page_size = super::super::PageSize::Infinite);
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert!(rt.find("tile-100").is_some());
+        assert!(rt.find("tile-101").is_some());
+        assert!(rt.find("page-prev").is_none());
+        assert!(rt.find("page-next").is_none());
+        assert!(rt.find("page-label").is_none());
+        // The per-page select lives in the toolbar next to Add sounds.
+        assert!(rt.presented("page-size-trigger").is_some());
+        assert!(rt.presented("add-sounds").is_some());
+    }
+
+    #[test]
+    fn infinite_mode_lays_out_pads_past_the_fold_for_the_scrollbar() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| {
+            s.page_size = super::super::PageSize::Infinite;
+            for i in 0..30 {
+                let mut extra = s.sounds[0].clone();
+                extra.id = 200 + i;
+                extra.title = format!("Extra pad {i}");
+                s.sounds.push(extra);
+            }
+        });
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        // The grid overflows the pane (the scrollbar's cue): the last pad is
+        // laid out well below the first row, inside the scroll viewport.
+        let first = rect(&rt, "tile-100");
+        let last = rt
+            .find("tile-229")
+            .expect("last pad laid out in the overflow");
+        assert!(
+            last.1 > first[1] + first[3],
+            "last pad {last:?} sits below the first row {first:?}"
+        );
+        assert!(rt.presented("grid-scroll").is_some());
+    }
+
+    #[test]
+    fn player_floats_without_pane_dividers() {
+        let rt = runtime(test_app());
+        // Floating player card, no hairlines between the panes.
+        assert!(rt.find("transport-card").is_some());
+        assert!(rt.find("transport-rule").is_none());
+        assert!(rt.find("routing-rule").is_none());
+        let card = rect(&rt, "transport-card");
+        let transport = rect(&rt, "transport");
+        assert!(card[0] > transport[0], "card is inset from the left edge");
+        assert!(
+            card[0] + card[2] < transport[0] + transport[2],
+            "card is inset from the right edge"
+        );
+    }
+
+    #[test]
+    fn panes_float_and_page_buttons_sit_inward_on_discs() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.page_size = super::super::PageSize::Fixed(1));
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        // The pads and routing panes are detached cards over the canvas,
+        // with a clear gap between them and margins from the window edges.
+        let root = rect(&rt, "root");
+        let library = rect(&rt, "library");
+        let routing = rect(&rt, "routing");
+        assert!(
+            library[0] > root[0] + 8.0,
+            "pads pane inset from the left edge"
+        );
+        assert!(
+            library[0] + library[2] < routing[0] - 4.0,
+            "a gap separates the pads and routing panes"
+        );
+        assert!(
+            routing[0] + routing[2] < root[0] + root[2] - 8.0,
+            "routing pane inset from the right edge"
+        );
+        // Each page button rides a filled disc flush with the grid side of
+        // its rail: centres sit past the rail midpoint, toward the pads.
+        let prev_bg = rect(&rt, "page-prev-bg");
+        let next_bg = rect(&rt, "page-next-bg");
+        let library_right = library[0] + library[2];
+        assert!(
+            prev_bg[0] + prev_bg[2] / 2.0 > library[0] + 24.0,
+            "previous-page disc moved inward from the left edge"
+        );
+        assert!(
+            next_bg[0] + next_bg[2] / 2.0 < library_right - 24.0,
+            "next-page disc moved inward from the right edge"
+        );
+        // The settings page floats the same way.
+        rt.update(|s, _| s.toggle_settings());
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let pane = rect(&rt, "settings-pane");
+        let settings = rect(&rt, "settings");
+        assert!(
+            settings[0] > pane[0] + 8.0,
+            "settings card inset in its pane"
+        );
+        assert!(
+            settings[0] + settings[2] < pane[0] + pane[2] - 8.0,
+            "settings card inset from the pane's right edge"
+        );
+    }
+
+    #[test]
+    fn eq_opens_in_a_popup_without_growing_the_tile() {
+        let mut rt = runtime(test_app());
+        // Closed: no popup content, and both pads keep the standard height.
+        assert!(rt.find("eq-100-content").is_none());
+        let grown = rect(&rt, "tile-100");
+        let plain = rect(&rt, "tile-101");
+        assert_eq!(grown[3], plain[3], "tiles start at the standard height");
+
+        let button = rect(&rt, "eq-button-100");
+        tap(
+            &mut rt,
+            button[0] + button[2] / 2.0,
+            button[1] + button[3] / 2.0,
+        );
+        assert_eq!(rt.state.eq_panel, Some(100));
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        // The popup carries the graph and overlays the board: the pad
+        // itself did not grow to make room for it.
+        assert!(rt.find("eq-100-content").is_some());
+        assert!(rt.find("eq-graph").is_some());
+        assert_eq!(
+            rect(&rt, "tile-100")[3],
+            plain[3],
+            "the EQ popup does not grow its pad"
+        );
+
+        // Dragging the focused (1 kHz) node up boosts it, inside the popup.
+        let graph = rect(&rt, "eq-graph");
+        let node_x = graph[0] + graph[2] * 0.537;
+        let node_y = graph[1] + graph[3] * 0.5;
+        rt.pointer_down(node_x, node_y);
+        rt.pointer_move(node_x, node_y - 24.0);
+        rt.pointer_up(node_x, node_y - 24.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.sounds[0].eq[2].gain_db > 1.0,
+            "node drag boosted the band, got {}",
+            rt.state.sounds[0].eq[2].gain_db
+        );
+
+        // Pressing outside the popup dismisses it, like a native popover.
+        tap(&mut rt, 640.0, 760.0);
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert_eq!(rt.state.eq_panel, None, "outside press closed the popup");
+        assert!(rt.find("eq-100-content").is_none());
+
+        // Reopen, then Escape closes the popup (and only the popup).
+        let button = rect(&rt, "eq-button-100");
+        tap(
+            &mut rt,
+            button[0] + button[2] / 2.0,
+            button[1] + button[3] / 2.0,
+        );
+        assert_eq!(rt.state.eq_panel, Some(100));
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        rt.update(|s, tx| {
+            crate::app::on_key_capture(s, &esc, tx);
+        });
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert_eq!(rt.state.eq_panel, None);
+        assert!(rt.find("eq-100-content").is_none());
+    }
+
+    #[test]
+    fn rename_editor_commits_on_enter() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, tx| {
+            s.begin_rename(100);
+            tx.focus_when_shown("rename-input-100", false);
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        for ch in "!".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        assert!(
+            rt.state.rename_edit.text.contains('!'),
+            "typed into rename field, got {:?}",
+            rt.state.rename_edit.text
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.rename_target, None);
+        assert!(rt.state.sounds[0].title.ends_with('!'));
+    }
+
+    #[test]
+    fn shortcut_capture_assigns_a_pad_shortcut() {
+        let mut rt = runtime(test_app());
+        rt.update(|s, _| s.begin_shortcut_capture(101));
+        rt.frame(0.0);
+        let ev = KeyEvent {
+            key: Key::Command('1'),
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        let consumed = std::cell::Cell::new(false);
+        rt.update(|s, tx| consumed.set(crate::app::on_key_capture(s, &ev, tx)));
+        assert!(consumed.get());
+        rt.frame(0.0);
+        assert_eq!(rt.state.shortcut_target, None);
+        assert_eq!(
+            rt.state.sounds[1].shortcut.as_ref().map(|s| s.label()),
+            Some("Ctrl+Alt+1".to_string())
+        );
+    }
+
+    #[test]
+    fn global_keys_drive_playback_and_escape_stops() {
+        let mut rt = runtime(test_app());
+        let play = KeyEvent {
+            key: Key::Command('p'),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        rt.update(|s, tx| {
+            crate::app::on_key_capture(s, &play, tx);
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state.transport.is_some(),
+            "Ctrl+P started the selected pad"
+        );
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        rt.update(|s, tx| {
+            crate::app::on_key_capture(s, &esc, tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.transport.is_none(), "Escape stopped playback");
+    }
+
+    #[test]
+    fn search_filters_pads_as_you_type() {
+        let mut rt = runtime(test_app());
+        rt.update(|_s, tx| {
+            tx.focus("search-input", false);
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        for ch in "second".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.search_query, "second");
+        assert_eq!(rt.state.filtered_sound_indices(), vec![1]);
+    }
+
+    #[test]
+    fn context_menu_opens_the_trim_editor() {
+        let mut rt = runtime(test_app());
+        let tile = rect(&rt, "tile-100");
+        let (x, y) = (tile[0] + 40.0, tile[1] + 60.0);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.presented("pad-menu").is_some(), "context menu shown");
+        assert_eq!(rt.state.selected_id, Some(100));
+        let item = rect(&rt, "menu-trim");
+        tap(&mut rt, item[0] + item[2] / 2.0, item[1] + item[3] / 2.0);
+        assert_eq!(rt.state.trim_target, Some(100));
+        assert!(rt.state.menu.is_none());
+    }
+
+    #[test]
+    fn dragging_the_volume_slider_changes_the_pad_volume() {
+        let mut rt = runtime(test_app());
+        let slider = rect(&rt, "volume-100");
+        let y = slider[1] + slider[3] / 2.0;
+        rt.pointer_down(slider[0] + slider[2] * 0.9, y);
+        rt.pointer_move(slider[0] + slider[2] * 0.25, y);
+        rt.pointer_up(slider[0] + slider[2] * 0.25, y);
+        rt.frame(0.0);
+        let volume = rt.state.sounds[0].volume;
+        assert!(
+            volume > 0.05 && volume < 0.6,
+            "volume dragged down from 1.0, got {volume}"
+        );
+    }
+
+    #[test]
+    fn settings_page_opens_from_the_hamburger_menu() {
+        let mut rt = runtime(test_app());
+        let burger = rect(&rt, "hamburger");
+        tap(
+            &mut rt,
+            burger[0] + burger[2] / 2.0,
+            burger[1] + burger[3] / 2.0,
+        );
+        assert!(rt.state.nav_menu_open);
+        for i in 0..30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let item = rect(&rt, "nav-settings");
+        tap(&mut rt, item[0] + item[2] / 2.0, item[1] + item[3] / 2.0);
+        assert!(rt.state.settings_open);
+        assert!(!rt.state.nav_menu_open);
+        assert!(rt.presented("settings-panel").is_some());
+        // The settings page keeps its own category sidebar.
+        assert!(rt.presented("settings-nav-preferences").is_some());
+        assert!(rt.presented("settings-nav-about").is_some());
     }
 }
