@@ -299,10 +299,11 @@ pub struct Sound {
     /// Playback rate for this pad only, snapped to the offered speeds.
     pub playback_speed: f32,
     pub status: SoundStatus,
-    /// The complete decoded file. Retained so the clip can be trimmed more
-    /// than once without decoding the file again.
+    /// The whole file, decoded. Only retained while the trim editor can still
+    /// move the boundaries — a trimmed pad plays from `decoded`, and keeping
+    /// minutes of audio nobody hears costs hundreds of MiB per pad.
     pub source: Option<Arc<DecodedSound>>,
-    /// The active playback result after trimming.
+    /// The region this pad plays.
     pub decoded: Option<Arc<DecodedSound>>,
     /// Trim boundaries in seconds on the original file.
     pub trim_start: f32,
@@ -386,11 +387,35 @@ impl Sound {
             .unwrap_or(self.full_duration_secs)
     }
 
-    /// Whether the full PCM is currently retained. A ready pad can be
-    /// unloaded under memory pressure (see `unload_pcm`); it then reloads
-    /// on demand before playback or trimming.
-    pub fn pcm_loaded(&self) -> bool {
+    /// The region of the file this pad plays, in seconds, when one was cut.
+    /// `None` plays the whole file, which is also what a pad that was never
+    /// trimmed asks the decoder for.
+    pub fn trim_window(&self) -> Option<(f32, f32)> {
+        let start = self.trim_start.max(0.0);
+        let end = self.trim_end;
+        if end - start <= 0.05 {
+            return None;
+        }
+        // A range that spans the file is not a trim: keeping all of it is what
+        // a full decode would do anyway.
+        let spans_file =
+            self.full_duration_secs > 0.0 && start <= 0.05 && end >= self.full_duration_secs - 0.05;
+        if spans_file {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    /// Whether the whole file's PCM is retained. Only the trim editor needs
+    /// it: playback runs from `decoded`, and a pad whose `source` was released
+    /// reloads the file before its boundaries can be moved again.
+    pub fn full_pcm_loaded(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// Whether this pad can play right now.
+    pub fn pcm_loaded(&self) -> bool {
+        self.decoded.is_some()
     }
 
     /// Drop the retained PCM (the bulk of a pad's memory) while keeping the
@@ -403,8 +428,26 @@ impl Sound {
         }
     }
 
+    /// Drop the whole-file PCM, keeping the clip the pad plays.
+    ///
+    /// The full copy exists only so the trim handles can be moved without
+    /// reading the file again; once the editor is closed it is dead weight, and
+    /// the trim editor reloads it on demand. A pad that plays its whole file
+    /// keeps the one copy it shares with `decoded`.
+    pub fn release_full_pcm(&mut self) {
+        let (Some(source), Some(decoded)) = (self.source.as_ref(), self.decoded.as_ref()) else {
+            return;
+        };
+        if !Arc::ptr_eq(source, decoded) {
+            self.source = None;
+        }
+    }
+
     /// Cut a region out of the original decoded audio and make it the
     /// playable version of this sound.
+    ///
+    /// The whole-file PCM is released afterwards: the trim editor is done with
+    /// it, and it reloads the file if the boundaries are moved again.
     pub fn apply_trim(&mut self, start_seconds: f32, end_seconds: f32) -> bool {
         let Some(source) = self.source.as_ref() else {
             return false;
@@ -421,6 +464,7 @@ impl Sound {
         self.trimmed_duration = decoded.duration;
         self.display_waveform = decoded.waveform.clone();
         self.decoded = Some(decoded);
+        self.release_full_pcm();
         true
     }
 
@@ -441,6 +485,8 @@ impl Sound {
             .to_string()
     }
 
+    /// Attach the whole file, decoded: the trim editor works on it, and the
+    /// clip this pad plays is cut out of it here.
     pub fn set_source(&mut self, source: Arc<DecodedSound>) {
         self.source = Some(source.clone());
         self.status = SoundStatus::Ready;
@@ -457,6 +503,23 @@ impl Sound {
         self.trimmed_duration = decoded.duration;
         self.display_waveform = decoded.waveform.clone();
         self.decoded = Some(decoded);
+    }
+
+    /// Attach the region this pad plays, as the decoder cut it out of the
+    /// file. A region narrower than the file holds nothing else; a clip that
+    /// is the whole file is reused as its own source so trimming it needs no
+    /// second read.
+    pub fn set_clip(&mut self, clip: Arc<DecodedSound>) {
+        self.status = SoundStatus::Ready;
+        self.full_duration_secs = if clip.full_duration > 0.0 {
+            clip.full_duration
+        } else {
+            clip.duration
+        };
+        self.trimmed_duration = clip.duration;
+        self.display_waveform = clip.waveform.clone();
+        self.source = (clip.full_duration <= clip.duration + 0.05).then(|| clip.clone());
+        self.decoded = Some(clip);
     }
 
     pub fn set_failed(&mut self, message: impl Into<String>) {
@@ -578,6 +641,7 @@ mod tests {
             samples: Arc::from(vec![0.5f32; samples].into_boxed_slice()),
             sample_rate,
             duration,
+            full_duration: duration,
             waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
         }
     }
@@ -716,5 +780,64 @@ mod tests {
         assert_eq!(sound.duration(), 1.0);
         assert_eq!(sound.full_duration(), 2.0);
         assert_eq!(sound.waveform().len(), 48);
+    }
+
+    #[test]
+    fn a_trim_window_is_the_region_a_pad_plays() {
+        let mut sound = Sound::with_id(10, PathBuf::from("clip.wav"), 1.0);
+        assert_eq!(sound.trim_window(), None, "an untouched pad plays it all");
+
+        sound.set_source(Arc::new(fake_decoded(200, 50, 2.0)));
+        assert_eq!(
+            sound.trim_window(),
+            None,
+            "reading the file widens the padding to the whole clip"
+        );
+
+        assert!(sound.apply_trim(0.5, 1.5));
+        assert_eq!(sound.trim_window(), Some((0.5, 1.5)));
+        assert!(
+            !sound.full_pcm_loaded(),
+            "applying a trim releases the file behind it"
+        );
+        assert!(sound.pcm_loaded(), "the pad still plays its clip");
+
+        // A trim that spans the file is not a trim.
+        sound.trim_start = 0.0;
+        sound.trim_end = 2.0;
+        assert_eq!(sound.trim_window(), None);
+    }
+
+    #[test]
+    fn a_clip_that_is_the_whole_file_needs_no_second_read_to_trim() {
+        let mut sound = Sound::with_id(11, PathBuf::from("clip.wav"), 1.0);
+        let whole = Arc::new(fake_decoded(200, 50, 2.0));
+        sound.set_clip(whole.clone());
+        assert!(sound.pcm_loaded());
+        assert!(
+            sound.full_pcm_loaded(),
+            "a clip of the whole file is its own source"
+        );
+        sound.release_full_pcm();
+        assert!(
+            sound.full_pcm_loaded(),
+            "the one copy is the audio the pad plays; it stays"
+        );
+        assert!(sound.pcm_loaded());
+
+        let region = Arc::new(DecodedSound {
+            samples: Arc::from(vec![0.5f32; 100].into_boxed_slice()),
+            sample_rate: 50,
+            duration: 1.0,
+            full_duration: 2.0,
+            waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
+        });
+        sound.set_clip(region);
+        assert!(sound.pcm_loaded());
+        assert!(
+            !sound.full_pcm_loaded(),
+            "a cut-down clip holds nothing of the file behind it"
+        );
+        assert_eq!(sound.duration(), 1.0);
     }
 }

@@ -4074,6 +4074,7 @@ mod tests {
             samples: Arc::from(vec![0.25f32; frames * 2].into_boxed_slice()),
             sample_rate: 48_000,
             duration: 2.0,
+            full_duration: 2.0,
             waveform: Arc::from(vec![0.5f32; 48].into_boxed_slice()),
         }
     }

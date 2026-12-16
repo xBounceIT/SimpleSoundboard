@@ -17,7 +17,7 @@ use cpal::{
 use symphonia::core::{
     codecs::audio::AudioDecoderOptions,
     errors::Error as SymphoniaError,
-    formats::{FormatOptions, TrackType, probe::Hint},
+    formats::{FormatOptions, Track, TrackType, probe::Hint},
     io::MediaSourceStream,
     meta::MetadataOptions,
 };
@@ -37,7 +37,12 @@ const MONITOR_MAX_SECONDS: f32 = 0.25;
 pub struct DecodedSound {
     pub samples: Arc<[f32]>,
     pub sample_rate: u32,
+    /// Length of the samples kept here.
     pub duration: f32,
+    /// Length of the whole file they were cut from: the pad shows this in the
+    /// trim editor and measures its trim window against it, so a decode that
+    /// only kept the window still knows the file's real length.
+    pub full_duration: f32,
     pub waveform: Arc<[f32]>,
 }
 
@@ -72,6 +77,7 @@ impl DecodedSound {
             samples: Arc::from(samples.to_vec().into_boxed_slice()),
             sample_rate: self.sample_rate,
             duration: (end_frame - start_frame) as f32 / self.sample_rate as f32,
+            full_duration: self.full_duration,
             waveform: Arc::from(build_waveform(samples).into_boxed_slice()),
         }
     }
@@ -1449,9 +1455,19 @@ pub fn looks_virtual(name: &str) -> bool {
 
 /// Decode an audio file to stereo f32, plus a compact peak waveform for the UI.
 ///
+/// `window` keeps only the samples inside a range of seconds on the file's own
+/// timeline — the region a trimmed pad actually plays. A pad keeps its PCM in
+/// RAM for instant playback, and f32 stereo costs ~10 MiB per minute, so
+/// decoding a 30-minute recording in full to play six seconds of it pins
+/// hundreds of MiB per pad for audio nobody hears. Skipping ahead is done by
+/// decoding and dropping the frames before the window rather than by seeking:
+/// seeking lands on a packet boundary whose timestamp the decoder cannot
+/// resolve to the exact frame, and a pad's first sample must be the same one
+/// the trim editor lined up.
+///
 /// This is intentionally independent from the UI so it can run on the background
 /// executor without holding up a frame.
-pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
+pub fn decode_audio(path: &Path, window: Option<(f32, f32)>) -> Result<DecodedSound> {
     let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     let media = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -1469,13 +1485,26 @@ pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
         )
         .with_context(|| format!("Unrecognized audio format: {}", path.display()))?;
     let mut format = probed;
-    let track = format
-        .default_track(TrackType::Audio)
-        .ok_or_else(|| anyhow!("No audio track in {}", path.display()))?;
-    let track_id = track.id;
-    let codec_params = track
-        .codec_params
-        .as_ref()
+    let (track_id, sample_rate_hint, full_duration) = {
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow!("No audio track in {}", path.display()))?;
+        let sample_rate = track
+            .codec_params
+            .as_ref()
+            .and_then(|params| params.audio())
+            .and_then(|params| params.sample_rate);
+        (
+            track.id,
+            sample_rate,
+            track_duration_seconds(track, sample_rate),
+        )
+    };
+    let codec_params = format
+        .tracks()
+        .iter()
+        .find(|track| track.id == track_id)
+        .and_then(|track| track.codec_params.as_ref())
         .and_then(|params| params.audio())
         .ok_or_else(|| anyhow!("Missing audio parameters in {}", path.display()))?;
 
@@ -1483,31 +1512,44 @@ pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
         .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
         .context("Unsupported audio codec")?;
 
-    let mut stereo = Vec::<f32>::new();
-    // Reserve from the file size over the encoded bytes-per-frame, so a
-    // multi-minute WAV lands in a right-sized buffer instead of doubling
-    // its way there (and copying again at the final Arc conversion). This
-    // is an estimate only — compressed formats simply reserve less.
+    // Frames of the decoded stream to keep: the window when one was requested,
+    // otherwise the whole file.
+    let mut keep = (0i64, i64::MAX);
+    if let (Some((start, end)), Some(rate)) = (window, sample_rate_hint)
+        && end > start
     {
-        let channels = codec_params
-            .channels
-            .as_ref()
-            .map(|channels| channels.count())
-            .unwrap_or(1)
-            .max(1);
-        let bits = codec_params
-            .bits_per_coded_sample
-            .or(codec_params.bits_per_sample)
-            .unwrap_or(8)
-            .max(8) as usize;
-        let bytes_per_frame = (channels * bits / 8).max(1);
-        if let Ok(metadata) = std::fs::metadata(path) {
-            let estimated_samples = (metadata.len() as usize / bytes_per_frame).saturating_mul(2);
-            let _ = stereo.try_reserve(estimated_samples);
+        let start_frame = (start.max(0.0) * rate as f32).round() as i64;
+        let end_frame = (end.max(0.0) * rate as f32).round() as i64;
+        if end_frame > start_frame {
+            keep = (start_frame, end_frame);
         }
+    }
+    // Without the file's declared length a windowed decode could leave the pad
+    // with the wrong timeline, so measure the whole file instead.
+    if keep.1 != i64::MAX && full_duration <= 0.0 {
+        keep = (0, i64::MAX);
+    }
+    let (keep_start, keep_end) = keep;
+
+    // Reserve from the length the container declares, so a multi-minute file
+    // lands in a right-sized buffer instead of doubling its way there (and
+    // copying again at the final Arc conversion). An estimate only.
+    let mut stereo = Vec::<f32>::new();
+    let expected_frames = if keep_end != i64::MAX {
+        keep_end - keep_start
+    } else if let Some(rate) = sample_rate_hint {
+        (full_duration.max(0.0) * rate as f32).round() as i64
+    } else {
+        0
+    };
+    if expected_frames > 0 {
+        let _ = stereo.try_reserve(expected_frames as usize * 2);
     }
     let mut sample_rate = 0u32;
     let mut packet_samples = Vec::<f32>::new();
+    // Index of the next frame the stream will hand over, so a window can be
+    // cut without ever holding the frames in front of it.
+    let mut next_frame = 0i64;
 
     loop {
         let packet = match format.next_packet() {
@@ -1538,24 +1580,46 @@ pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
 
         let spec = audio.spec();
         sample_rate = spec.rate();
+        if sample_rate == 0 {
+            continue;
+        }
         let channels = spec.channels().count().max(1);
         packet_samples.resize(audio.samples_interleaved(), 0.0);
         audio.copy_to_slice_interleaved(&mut packet_samples);
 
-        if channels == 1 {
-            for sample in &packet_samples {
-                stereo.push(*sample);
-                stereo.push(*sample);
+        let frames = packet_samples.len() / channels;
+        let first = next_frame;
+        next_frame += frames as i64;
+        // Frames of this packet inside the window, if any.
+        let drop = (keep_start - first).clamp(0, frames as i64) as usize;
+        let take = ((keep_end - first).clamp(0, frames as i64) as usize).saturating_sub(drop);
+        if take > 0 {
+            let packet = &packet_samples[drop * channels..(drop + take) * channels];
+            stereo.reserve(take * 2);
+            if channels == 1 {
+                for sample in packet {
+                    stereo.push(*sample);
+                    stereo.push(*sample);
+                }
+            } else {
+                for frame in packet.chunks(channels) {
+                    stereo.push(frame[0]);
+                    stereo.push(frame[1]);
+                }
             }
-        } else {
-            for frame in packet_samples.chunks(channels) {
-                stereo.push(frame[0]);
-                stereo.push(if channels > 1 { frame[1] } else { frame[0] });
-            }
+        }
+        if next_frame >= keep_end {
+            break;
         }
     }
 
     if stereo.is_empty() || sample_rate == 0 {
+        // A trim saved against a file that has since been replaced shorter
+        // points past its end. The pad still has to play, so fall back to the
+        // whole file: better the wrong region than a pad that cannot be used.
+        if keep_start > 0 || keep_end != i64::MAX {
+            return decode_audio(path, None);
+        }
         bail!("The file contains no decodable audio");
     }
 
@@ -1567,8 +1631,32 @@ pub fn decode_audio(path: &Path) -> Result<DecodedSound> {
         samples: Arc::from(stereo.into_boxed_slice()),
         sample_rate,
         duration,
+        full_duration: if full_duration > 0.0 {
+            full_duration
+        } else {
+            duration
+        },
         waveform: Arc::from(waveform.into_boxed_slice()),
     })
+}
+
+/// Length of a file in seconds, from the container's own declaration.
+///
+/// Documents the track's timebase and duration first because it is the value
+/// the container states; the frame count is the fallback for readers that only
+/// count frames.
+fn track_duration_seconds(track: &Track, sample_rate: Option<u32>) -> f32 {
+    if let (Some(time_base), Some(duration)) = (track.time_base, track.duration)
+        && let Some(time) = time_base.calc_duration(duration)
+    {
+        return time.as_secs_f64() as f32;
+    }
+    if let (Some(frames), Some(rate)) = (track.num_frames, sample_rate)
+        && rate > 0
+    {
+        return frames as f32 / rate as f32;
+    }
+    0.0
 }
 
 fn build_waveform(stereo: &[f32]) -> Vec<f32> {
@@ -1624,6 +1712,7 @@ mod tests {
             samples: Arc::from(samples.into_boxed_slice()),
             sample_rate: 48_000,
             duration: frames as f32 / 48_000.0,
+            full_duration: frames as f32 / 48_000.0,
             waveform: Arc::from(vec![1.0f32; WAVEFORM_BUCKETS].into_boxed_slice()),
         }
     }
@@ -1667,6 +1756,7 @@ mod tests {
             ),
             sample_rate: 48_000,
             duration: 0.1,
+            full_duration: 0.1,
             waveform: Arc::from(vec![1.0f32; WAVEFORM_BUCKETS].into_boxed_slice()),
         };
         mixer.trigger(3, Arc::new(alternating), 1.0, 0.0, 1.0);
@@ -1850,6 +1940,7 @@ mod tests {
             samples: Arc::from(samples.into_boxed_slice()),
             sample_rate: rate,
             duration: frames as f32 / rate as f32,
+            full_duration: frames as f32 / rate as f32,
             waveform: Arc::from(vec![1.0f32; WAVEFORM_BUCKETS].into_boxed_slice()),
         }
     }
@@ -1968,6 +2059,11 @@ mod tests {
                 (phase.sin() * 8_000.0) as i16
             })
             .collect();
+        write_wav(path, &samples, sample_rate);
+    }
+
+    /// Write a mono 16-bit WAV so a decode can be checked sample by sample.
+    fn write_wav(path: &Path, samples: &[i16], sample_rate: u32) {
         let data_len = (samples.len() * 2) as u32;
         let mut data = Vec::with_capacity(44 + data_len as usize);
         data.extend_from_slice(b"RIFF");
@@ -1992,7 +2088,7 @@ mod tests {
     fn wav_decoding_produces_stereo_pcm() {
         let path = std::env::temp_dir().join("simple-soundboard-audio-test.wav");
         write_test_wav(&path);
-        let decoded = decode_audio(&path).unwrap();
+        let decoded = decode_audio(&path, None).unwrap();
         assert_eq!(decoded.sample_rate, 8_000);
         assert!((decoded.duration - 0.1).abs() < 0.01);
         assert_eq!(decoded.samples.len(), 1600);
@@ -2001,9 +2097,58 @@ mod tests {
     }
 
     #[test]
+    fn a_windowed_decode_is_the_same_audio_as_the_full_decode() {
+        // One second of a rising ramp, so a shift of even a few frames shows.
+        let path = std::env::temp_dir().join("simple-soundboard-window-test.wav");
+        let samples: Vec<i16> = (0..8_000).map(|index| (index % 30_000) as i16).collect();
+        write_wav(&path, &samples, 8_000);
+
+        let full = decode_audio(&path, None).unwrap();
+        let window = decode_audio(&path, Some((0.25, 0.5))).unwrap();
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(window.sample_rate, full.sample_rate);
+        assert!(
+            (window.duration - 0.25).abs() < 0.002,
+            "{}",
+            window.duration
+        );
+        assert!(
+            (window.full_duration - full.duration).abs() < 0.002,
+            "a window still reports the file's length"
+        );
+        let from = (0.25 * full.sample_rate as f32).round() as usize;
+        let expected = &full.samples[from * 2..from * 2 + window.samples.len()];
+        assert_eq!(
+            window.samples.as_ref(),
+            expected,
+            "the window must be a slice of the full decode, not a re-timed copy"
+        );
+        assert!(
+            window.samples.len() < full.samples.len() / 2,
+            "only the window is kept"
+        );
+    }
+
+    #[test]
+    fn a_window_past_the_end_of_the_file_falls_back_to_the_whole_file() {
+        // A trim saved against a file that has since been replaced shorter.
+        let path = std::env::temp_dir().join("simple-soundboard-window-past-end.wav");
+        write_test_wav(&path);
+        let full = decode_audio(&path, None).unwrap();
+        let decoded = decode_audio(&path, Some((5.0, 6.0))).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(
+            decoded.samples.len(),
+            full.samples.len(),
+            "the pad still plays instead of failing"
+        );
+    }
+
+    #[test]
     fn mp3_decoding_works_with_the_mp3_feature() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sine.mp3");
-        let decoded = decode_audio(&path).unwrap();
+        let decoded = decode_audio(&path, None).unwrap();
         assert!(decoded.sample_rate > 0);
         assert!(decoded.duration > 0.2);
         assert!(!decoded.samples.is_empty());
@@ -2069,6 +2214,7 @@ mod tests {
             samples: Arc::from(vec![0.1f32; frames * 2].into_boxed_slice()),
             sample_rate: 44_100,
             duration: 2.0,
+            full_duration: 2.0,
             waveform: Arc::from(vec![0.1f32; WAVEFORM_BUCKETS].into_boxed_slice()),
         };
         let mut mixer = Mixer::default();

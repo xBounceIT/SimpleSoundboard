@@ -129,17 +129,20 @@ pub(crate) const ROUTING_PANEL_WIDTH_REM: f32 = 20.0;
 pub(crate) const PAGE_RAIL_WIDTH_REM: f32 = 3.0;
 
 /// Ceiling on PCM retained across the whole bank, in bytes of unique decoded
-/// audio. A multi-minute stereo WAV decodes to ~100+MiB of f32 samples, so an
-/// unbounded bank of long files exhausts RAM many times over; past this budget
-/// the least-recently-touched idle pads unload their PCM (keeping durations
-/// and peak waveforms for the UI) and reload on demand when played or trimmed.
-/// The pad on air, the selected pad and the pad being trimmed are never
-/// unloaded, and a single pad may exceed the budget on its own.
+/// audio. A pad keeps its PCM in RAM so a press plays instantly, and f32
+/// stereo costs ~10MiB per minute: an unbounded bank of long files exhausts
+/// RAM many times over. A trimmed pad only ever holds the region it plays (see
+/// `decode_window`), so this ceiling mostly bounds a bank of long, untrimmed
+/// files; past it the least-recently-touched idle pads unload their PCM
+/// (keeping durations and peak waveforms for the UI) and reload on demand when
+/// played or trimmed. The pad on air, the selected pad and the pad being
+/// trimmed are never unloaded, and a single pad may exceed the budget on its
+/// own.
 const PCM_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
-/// How many files decode at once. Each decode transiently holds its whole
-/// PCM in memory, so importing a folder of long files must not spawn a
-/// decoder (and a full second copy) per file all at once.
+/// How many files decode at once. Each decode transiently holds the region it
+/// keeps, so importing a folder of long files must not spawn a decoder per
+/// file all at once.
 const MAX_CONCURRENT_DECODES: usize = 4;
 
 /// How long a toast stays on screen.
@@ -255,14 +258,18 @@ pub(crate) enum TrimDrag {
     },
 }
 
-/// Identity of a file on disk for the decode cache. Metadata changes make a
-/// cached decode miss, so an edited file is always read again.
+/// Identity of a decode for the cache. Metadata changes make a cached decode
+/// miss, so an edited file is always read again; the trim window is part of the
+/// key because two pads can play different regions of the same file, and each
+/// decode keeps only its own region.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DecodeCacheKey {
     path: PathBuf,
     length: u64,
     modified_secs: u64,
     modified_nanos: u64,
+    /// Trim window in milliseconds, `None` for the whole file.
+    window: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -442,9 +449,7 @@ pub(crate) fn fps_from_label(label: &str, monitor_hz: u32) -> Option<Option<u32>
         return Some(None);
     }
     let fps: u32 = label.parse().ok()?;
-    FPS_LIMIT_OPTIONS
-        .contains(&fps)
-        .then_some(Some(fps))
+    FPS_LIMIT_OPTIONS.contains(&fps).then_some(Some(fps))
 }
 
 /// Refresh rate of the primary display in hertz, detected once per process
@@ -1162,16 +1167,24 @@ impl SoundboardApp {
         self.toast = Some((message.into(), Instant::now()));
     }
 
+    /// Decode the PCM a pad needs. `trim_after_load` loads the whole file and
+    /// opens the trim editor once it lands; otherwise only the region the pad
+    /// plays is decoded, which is all playback ever touches.
     fn load_sound(&mut self, id: SoundId, path: PathBuf, trim_after_load: bool) {
-        let key = decode_cache_key(&path);
+        let window = self.decode_window(id, trim_after_load);
+        let key = decode_cache_key(&path, window);
 
         // A pad re-created on top of a previously decoded file can attach it
         // without spending another pass through the decoder.
-        if let Some(source) = self.decode_cache.get(&key).and_then(Weak::upgrade) {
+        if let Some(decoded) = self.decode_cache.get(&key).and_then(Weak::upgrade) {
             let Some(sound) = self.sounds.iter_mut().find(|sound| sound.id == id) else {
                 return;
             };
-            sound.set_source(source);
+            if key.window.is_some() {
+                sound.set_clip(decoded);
+            } else {
+                sound.set_source(decoded);
+            }
             if trim_after_load {
                 self.pending_trims.push_back(id);
             }
@@ -1209,14 +1222,30 @@ impl SoundboardApp {
         self.spawn_decode(key, path);
     }
 
+    /// The region of the file a decode should keep: the pad's trim window,
+    /// unless the trim editor is what asked for the decode and needs the whole
+    /// file to move the handles over.
+    fn decode_window(&self, id: SoundId, trim_after_load: bool) -> Option<(f32, f32)> {
+        if trim_after_load {
+            return None;
+        }
+        self.sounds
+            .iter()
+            .find(|sound| sound.id == id)
+            .and_then(Sound::trim_window)
+    }
+
     /// Start one decode thread for a key whose waiters are already recorded.
     /// Callers bound concurrency via `decode_running`/`decode_queue`.
     fn spawn_decode(&mut self, key: DecodeCacheKey, path: PathBuf) {
         self.decode_running.insert(key.clone());
         let sender = self.events_tx.clone();
         let waker = self.waker.clone();
+        let window = key
+            .window
+            .map(|(start, end)| (start as f32 / 1000.0, end as f32 / 1000.0));
         std::thread::spawn(move || {
-            let result = audio::decode_audio(&path)
+            let result = audio::decode_audio(&path, window)
                 .map(Arc::new)
                 .map_err(|error| error.to_string());
             let _ = sender.send(AppEvent::DecodeDone { key, result });
@@ -1259,16 +1288,28 @@ impl SoundboardApp {
     /// `play_pending` once the decode lands) and `trim_after_load` queues
     /// the trim editor to open. Already-loaded pads just run the deferred
     /// action immediately.
+    ///
+    /// Only what the caller needs is decoded: playback wants the region the pad
+    /// plays, the trim editor wants the whole file.
     fn ensure_pcm(&mut self, id: SoundId, play_ratio: Option<f32>, trim_after_load: bool) {
-        let Some((path, loaded)) = self
-            .sounds
-            .iter()
-            .find(|sound| sound.id == id)
-            .map(|sound| (sound.path.clone(), sound.pcm_loaded()))
+        let Some((path, available)) =
+            self.sounds
+                .iter()
+                .find(|sound| sound.id == id)
+                .map(|sound| {
+                    (
+                        sound.path.clone(),
+                        if trim_after_load {
+                            sound.full_pcm_loaded()
+                        } else {
+                            sound.pcm_loaded()
+                        },
+                    )
+                })
         else {
             return;
         };
-        if loaded {
+        if available {
             if let Some(ratio) = play_ratio {
                 self.pending_plays.insert(id, ratio);
                 self.play_pending(id);
@@ -1337,8 +1378,9 @@ impl SoundboardApp {
         let waiters = self.decode_inflight.remove(&key).unwrap_or_default();
         self.decode_running.remove(&key);
         match result {
-            Ok(source) => {
-                self.decode_cache.insert(key, Arc::downgrade(&source));
+            Ok(decoded) => {
+                self.decode_cache
+                    .insert(key.clone(), Arc::downgrade(&decoded));
                 if self.decode_cache.len() > 128 {
                     self.decode_cache.retain(|_, weak| weak.upgrade().is_some());
                     if self.decode_cache.len() > 128 {
@@ -1356,7 +1398,11 @@ impl SoundboardApp {
                         .iter_mut()
                         .find(|sound| sound.id == waiter.sound_id)
                     {
-                        sound.set_source(source.clone());
+                        if key.window.is_some() {
+                            sound.set_clip(decoded.clone());
+                        } else {
+                            sound.set_source(decoded.clone());
+                        }
                     }
                     if waiter.trim_after_load {
                         self.pending_trims.push_back(waiter.sound_id);
@@ -2726,7 +2772,7 @@ impl SoundboardApp {
             let valid = self
                 .sounds
                 .iter()
-                .any(|sound| sound.id == id && sound.source.is_some());
+                .any(|sound| sound.id == id && sound.full_pcm_loaded());
             if valid {
                 self.open_trim_for(id);
                 return;
@@ -2735,7 +2781,7 @@ impl SoundboardApp {
     }
 
     pub(crate) fn open_trim_for(&mut self, id: SoundId) {
-        let Some((duration, trim_start, trim_end, loaded, ready)) = self
+        let Some((duration, trim_start, trim_end, full_pcm, ready)) = self
             .sounds
             .iter()
             .find(|sound| sound.id == id)
@@ -2744,16 +2790,17 @@ impl SoundboardApp {
                     sound.full_duration(),
                     sound.trim_start,
                     sound.trim_end,
-                    sound.pcm_loaded(),
+                    sound.full_pcm_loaded(),
                     matches!(sound.status, SoundStatus::Ready),
                 )
             })
         else {
             return;
         };
-        // The editor edits the full PCM; an unloaded pad reloads first and
-        // the editor opens from the pending-trim queue when it lands.
-        if ready && !loaded {
+        // The editor edits the full PCM; a pad that only holds its trimmed
+        // clip reloads the whole file first and the editor opens from the
+        // pending-trim queue when it lands.
+        if ready && !full_pcm {
             self.ensure_pcm(id, None, true);
             return;
         }
@@ -2785,11 +2832,16 @@ impl SoundboardApp {
         if self.trim_preview_active {
             self.stop_playback();
         }
-        if self.trim_target.take().is_none() {
+        let Some(id) = self.trim_target.take() else {
             return;
-        }
+        };
         self.trim_drag = None;
         self.trim_pan = None;
+        // The editor was the only thing that needed the whole file.
+        if let Some(sound) = self.sounds.iter_mut().find(|sound| sound.id == id) {
+            sound.release_full_pcm();
+        }
+        self.enforce_pcm_budget();
         self.maybe_open_next_trim();
     }
 
@@ -3554,7 +3606,7 @@ fn mix_sound_id(mut id: SoundId) -> SoundId {
     id ^ (id >> 31)
 }
 
-fn decode_cache_key(path: &Path) -> DecodeCacheKey {
+fn decode_cache_key(path: &Path, window: Option<(f32, f32)>) -> DecodeCacheKey {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (length, modified_secs, modified_nanos) = match fs::metadata(&canonical) {
         Ok(metadata) => {
@@ -3568,18 +3620,27 @@ fn decode_cache_key(path: &Path) -> DecodeCacheKey {
         }
         Err(_) => (0, 0, 0),
     };
+    // Milliseconds are close enough for a cache key: a trim difference finer
+    // than that decodes to the same frames anyway.
+    let window = window.map(|(start, end)| {
+        (
+            (start.max(0.0) * 1000.0).round() as u32,
+            (end.max(0.0) * 1000.0).round() as u32,
+        )
+    });
     DecodeCacheKey {
         path: canonical,
         length,
         modified_secs,
         modified_nanos,
+        window,
     }
 }
 
 /// Total PCM bytes retained by the bank, counting each distinct sample
-/// allocation once: pads sharing a decoded file (duplicate imports, or an
-/// untrimmed pad whose `decoded` is the `source` clone) reference the same
-/// allocation, while a trimmed pad retains its source plus its trimmed copy.
+/// allocation once: pads sharing a decoded file (duplicate imports, or a pad
+/// whose `decoded` is the `source` clone) reference the same allocation, while
+/// a clip cut out of a file is its own allocation.
 fn retained_pcm_bytes(sounds: &[Sound]) -> usize {
     let mut seen: HashSet<usize> = HashSet::new();
     let mut total = 0usize;
@@ -3669,13 +3730,13 @@ fn load_state() -> PersistedState {
 #[cfg(test)]
 mod tests {
     use super::{
-        FPS_LIMIT_OPTIONS, LibraryMetrics, PageSize, PersistedSound, PersistedState,
-        SoundboardApp, build_monitor_devices, decode_cache_key, eviction_candidate,
-        fps_from_label, fps_limit_labels, fps_monitor_label, fresh_sound_id, initial_trim_view,
-        normalize_path, page_size_labels, playback_watchdog_expired, retained_pcm_bytes,
-        snapped_zoom_span, speed_from_position, speed_slider_position, state_path,
-        trim_fraction_to_pct, trim_pct_to_fraction, trim_view_start_after_pan, waveform_bar_filled,
-        waveform_ratio, waveform_seek_ratio,
+        DecodeWaiter, FPS_LIMIT_OPTIONS, LibraryMetrics, PageSize, PersistedSound, PersistedState,
+        SoundboardApp, build_monitor_devices, decode_cache_key, eviction_candidate, fps_from_label,
+        fps_limit_labels, fps_monitor_label, fresh_sound_id, initial_trim_view, normalize_path,
+        page_size_labels, playback_watchdog_expired, retained_pcm_bytes, snapped_zoom_span,
+        speed_from_position, speed_slider_position, state_path, trim_fraction_to_pct,
+        trim_pct_to_fraction, trim_view_start_after_pan, waveform_bar_filled, waveform_ratio,
+        waveform_seek_ratio,
     };
 
     fn auto_page_size_for(width: f32, height: f32, rem: f32) -> usize {
@@ -3696,6 +3757,7 @@ mod tests {
                 samples: Arc::from(vec![0.5f32; samples].into_boxed_slice()),
                 sample_rate: 50,
                 duration: samples as f32 / 100.0,
+                full_duration: samples as f32 / 100.0,
                 waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
             }),
         )
@@ -3949,9 +4011,9 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::write(&path, b"a").expect("write");
-        let before = decode_cache_key(&path);
+        let before = decode_cache_key(&path, None);
         std::fs::write(&path, b"abcd").expect("rewrite");
-        let after = decode_cache_key(&path);
+        let after = decode_cache_key(&path, None);
         let _ = std::fs::remove_file(&path);
         assert_ne!(before, after);
     }
@@ -4117,11 +4179,11 @@ mod tests {
             200 * 4 * 2
         );
 
-        // A trimmed pad retains its full source plus the trimmed copy:
-        // 200 source samples + 50 trimmed samples (0.5s..1.0s at 50 Hz).
+        // A trimmed pad keeps only the region it plays: 50 samples
+        // (0.5s..1.0s at 50 Hz) instead of the 200-sample file behind it.
         let mut trimmed = fake_sound(4, 200);
         assert!(trimmed.apply_trim(0.5, 1.0));
-        assert_eq!(retained_pcm_bytes(&[trimmed]), (200 + 50) * 4);
+        assert_eq!(retained_pcm_bytes(&[trimmed]), 50 * 4);
     }
 
     #[test]
@@ -4170,6 +4232,7 @@ mod tests {
             samples: Arc::from(vec![0.5f32; 200].into_boxed_slice()),
             sample_rate: 50,
             duration: 2.0,
+            full_duration: 2.0,
             waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
         }));
         sound.unload_pcm();
@@ -4182,16 +4245,102 @@ mod tests {
         // Simulate the reload landing (the real decode thread is also
         // running on the fixture; its completion is never polled here).
         app.finish_load(
-            decode_cache_key(&path),
+            decode_cache_key(&path, None),
             Ok(Arc::new(crate::audio::DecodedSound {
                 samples: Arc::from(vec![0.5f32; 200].into_boxed_slice()),
                 sample_rate: 50,
                 duration: 2.0,
+                full_duration: 2.0,
                 waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
             })),
         );
 
         assert!(app.sounds[0].pcm_loaded());
         assert!(!app.pending_plays.contains_key(&9));
+    }
+
+    /// A two-second file at 50 Hz standing in for a long recording.
+    fn fake_recording(id: u64, trim_start: f32, trim_end: f32) -> Sound {
+        let mut sound = Sound::with_id(id, PathBuf::from(format!("{id}.wav")), 1.0);
+        sound.trim_start = trim_start;
+        sound.trim_end = trim_end;
+        sound.full_duration_secs = 2.0;
+        sound
+    }
+
+    fn fake_pcm(
+        samples: usize,
+        duration: f32,
+        full_duration: f32,
+    ) -> Arc<crate::audio::DecodedSound> {
+        Arc::new(crate::audio::DecodedSound {
+            samples: Arc::from(vec![0.5f32; samples].into_boxed_slice()),
+            sample_rate: 50,
+            duration,
+            full_duration,
+            waveform: Arc::from(vec![0.25f32; 48].into_boxed_slice()),
+        })
+    }
+
+    #[test]
+    fn a_trimmed_pad_only_asks_the_decoder_for_the_region_it_plays() {
+        let mut app = SoundboardApp::for_test();
+        app.sounds = vec![fake_recording(1, 0.5, 1.0), fake_recording(2, 0.0, 2.0)];
+
+        assert_eq!(app.decode_window(1, false), Some((0.5, 1.0)));
+        assert_eq!(
+            app.decode_window(2, false),
+            None,
+            "a pad that plays its whole file decodes all of it"
+        );
+        assert_eq!(
+            app.decode_window(1, true),
+            None,
+            "the trim editor needs the whole file"
+        );
+    }
+
+    #[test]
+    fn a_windowed_decode_holds_only_the_clip_and_the_trim_editor_reloads_the_file() {
+        let mut app = SoundboardApp::for_test();
+        app.sounds = vec![fake_recording(1, 0.5, 1.0)];
+        let path = app.sounds[0].path.clone();
+
+        // A trim of 0.5s..1.0s of a 2s file: 25 frames at 50 Hz.
+        let clip = fake_pcm(50, 0.5, 2.0);
+        let key = decode_cache_key(&path, Some((0.5, 1.0)));
+        app.decode_inflight.insert(
+            key.clone(),
+            vec![DecodeWaiter {
+                sound_id: 1,
+                trim_after_load: false,
+            }],
+        );
+        app.finish_load(key, Ok(clip));
+
+        assert!(app.sounds[0].pcm_loaded());
+        assert!(
+            !app.sounds[0].full_pcm_loaded(),
+            "nothing of the file behind the trim is retained"
+        );
+        assert_eq!(retained_pcm_bytes(&app.sounds), 50 * 4);
+        assert_eq!(app.sounds[0].duration(), 0.5);
+        assert_eq!(
+            app.sounds[0].full_duration(),
+            2.0,
+            "the pad still knows how long the file is"
+        );
+
+        // Opening the trim editor loads the whole file, and closing it drops
+        // the file again while the pad keeps playing its clip.
+        app.sounds[0].set_source(fake_pcm(200, 2.0, 2.0));
+        assert!(app.sounds[0].full_pcm_loaded());
+        app.trim_target = Some(1);
+        app.cancel_trim();
+        assert!(app.sounds[0].pcm_loaded());
+        assert!(
+            !app.sounds[0].full_pcm_loaded(),
+            "closing the editor releases the whole file"
+        );
     }
 }
