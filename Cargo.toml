@@ -13,13 +13,13 @@ anyhow = "1"
 cpal = "0.18.2"
 # Opencode Rune (anomalyco/rune): the GPU UI engine behind OpenCode Desktop.
 # Pinned to a dev revision — Rune is pre-release and ships from git.
-rune = { git = "https://github.com/anomalyco/rune", rev = "cb74073de7548a4071110c3f9eca239acdc4507c", features = ["native-file-dialog", "tooling"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "16bffccad46094ce34a45f61f79dd3bc7374c112", features = ["native-file-dialog", "tooling"] }
 # Generic themable components (Button, Slider, Select, Switch, TextInput, Menu)
 # and the OpenCode theme crate carrying the icon catalog. The kit is recolored
 # to this app's palette in theme.rs; syntax highlighting and studio widgets
 # stay off.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cb74073de7548a4071110c3f9eca239acdc4507c", default-features = false }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "cb74073de7548a4071110c3f9eca239acdc4507c" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "16bffccad46094ce34a45f61f79dd3bc7374c112", default-features = false }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "16bffccad46094ce34a45f61f79dd3bc7374c112" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 symphonia = { version = "0.6.1", features = ["mp3"] }
@@ -29,9 +29,9 @@ ureq = "3.3"
 # vendored wgpu/wgpu-hal/naga are patched in at the same rev as `rune` above
 # (see "Depending on Rune" in anomalyco/rune). Keep all three revs identical.
 [patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "cb74073de7548a4071110c3f9eca239acdc4507c" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cb74073de7548a4071110c3f9eca239acdc4507c" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "cb74073de7548a4071110c3f9eca239acdc4507c" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "16bffccad46094ce34a45f61f79dd3bc7374c112" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "16bffccad46094ce34a45f61f79dd3bc7374c112" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "16bffccad46094ce34a45f61f79dd3bc7374c112" }
 
 [build-dependencies]
 embed-resource = "3"

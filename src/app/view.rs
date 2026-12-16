@@ -17,8 +17,8 @@ use rune_theme_opencode::icons as ic;
 
 use super::{
     LibraryMetrics, MIN_TRIM_VIEW_SPAN_PCT, PadMenu, PageSize, REM, SoundboardApp, TrimDrag,
-    device_labels, monitor_device_labels, page_size_labels, waveform_bar_filled, waveform_ratio,
-    waveform_seek_ratio,
+    device_labels, fps_from_label, fps_limit_labels, fps_monitor_label, monitor_device_labels,
+    monitor_refresh_hz, page_size_labels, waveform_bar_filled, waveform_ratio, waveform_seek_ratio,
 };
 use crate::model::{
     EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB, EqBand, Sound, SoundId, format_duration, format_eq_frequency,
@@ -3208,10 +3208,9 @@ fn render_empty_state(s: &SoundboardApp, k: &Kit) -> El {
 
 fn render_settings(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
     let panel: El = match s.settings_section {
-        super::SettingsSection::Preferences => render_settings_preferences(s, k),
+        super::SettingsSection::Preferences => render_settings_preferences(s, k, layer),
         super::SettingsSection::About => render_settings_about(s, k),
     };
-    let _ = layer;
     col()
         .key("settings")
         .grow(1.0)
@@ -3344,8 +3343,14 @@ fn settings_heading(title: &str, subtitle: &str) -> El {
         )
 }
 
-fn render_settings_preferences(s: &SoundboardApp, k: &Kit) -> El {
+fn render_settings_preferences(s: &SoundboardApp, k: &Kit, layer: &mut Vec<El>) -> El {
     let on = s.polyphonic;
+    let monitor_hz = monitor_refresh_hz();
+    let fps_labels = fps_limit_labels(monitor_hz);
+    let fps_current = match s.fps_limit {
+        Some(fps) => fps.to_string(),
+        None => fps_monitor_label(monitor_hz),
+    };
     col()
         .key("settings-preferences")
         .gap(20.0)
@@ -3406,6 +3411,53 @@ fn render_settings_preferences(s: &SoundboardApp, k: &Kit) -> El {
                                 .build(k)
                                 .key("polyphonic-switch"),
                         ),
+                ),
+        )
+        .child(
+            row()
+                .key("fps-limit-row")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(24.0)
+                .pt(4.0)
+                .child(
+                    col()
+                        .key("fps-limit-text")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("Frame rate limit")
+                                .key("fps-limit-title")
+                                .font(type_::BODY_MEDIUM)
+                                .color(p().ink),
+                        )
+                        .child(
+                            text("Caps how often the interface refreshes while sound plays — meters and seek bar included. The default follows your monitor's refresh rate; lower it to spend less CPU while a clip is on air.")
+                                .key("fps-limit-desc")
+                                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                                .color(p().ink_muted)
+                                .wrap()
+                                .max_w(640.0),
+                        ),
+                )
+                .child(
+                    // No `.key(...)` after `build`: the trigger must keep the
+                    // `{key}-trigger` key the listbox anchors to.
+                    Select::new("fps-limit", &fps_labels)
+                        .appearance(rune_kit::SelectAppearance::Field)
+                        .label("Frame rate limit")
+                        .width(196.0)
+                        .current(Some(fps_current.as_str()))
+                        .open_state(&s.fps_picker, |s: &mut SoundboardApp| &mut s.fps_picker)
+                        .on_choose(move |s: &mut SoundboardApp, v: &str, _| {
+                            if let Some(limit) = fps_from_label(v, monitor_hz) {
+                                s.set_fps_limit(limit);
+                            }
+                        })
+                        .build(k, layer),
                 ),
         )
 }

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx, Waker};
+use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx, WakeKey, Waker, WindowEvent};
 use rune_kit::SelectState;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,8 @@ use crate::{
     model::{
         EQ_MAX_Q, EQ_MIN_Q, EqBand, EqBands, KeyShortcut, KeyStroke, MAX_PLAYBACK_SPEED,
         MAX_SOUND_VOLUME, MIN_PLAYBACK_SPEED, Sound, SoundId, SoundStatus, default_eq_bands,
-        format_percent, is_supported_audio, normalize_eq_bands, normalize_playback_speed, sound_id,
+        format_percent, is_supported_audio, normalize_eq_bands, normalize_peak,
+        normalize_playback_speed, peak_to_db, sound_id,
     },
     update::{self, AvailableUpdate},
 };
@@ -144,6 +145,23 @@ const MAX_CONCURRENT_DECODES: usize = 4;
 /// How long a toast stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 
+/// Keyed wake for live audio telemetry (transport, VU meters, mic meter).
+const TELEMETRY_WAKE: WakeKey = WakeKey::new(1);
+
+/// Keyed wake for expiring a transient toast without polling at frame rate.
+const TOAST_WAKE: WakeKey = WakeKey::new(2);
+
+/// How long live UI telemetry stays paused after the last `WindowEvent::Moved`,
+/// keeping Windows' modal move loop free of competing GPU presents.
+const WINDOW_MOVE_QUIET: Duration = Duration::from_millis(160);
+
+/// Linear peak threshold matching `normalize_peak`'s -48 dB bar floor
+/// (`10^(-48/20) ≈ 0.003981`): signals below this draw an empty meter.
+const MIC_METER_FLOOR: f32 = 0.004;
+
+/// Linear peak threshold matching `peak_to_db`'s `-∞` cutoff (`0.0001`).
+const OUTPUT_METER_FLOOR: f32 = 0.0001;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedState {
     #[serde(default)]
@@ -182,6 +200,10 @@ struct PersistedState {
     /// Let pads play on top of each other instead of interrupting.
     #[serde(default)]
     polyphonic: Option<bool>,
+    /// Interface refresh-rate cap in frames per second; `None` follows the
+    /// monitor's own refresh rate (the default).
+    #[serde(default)]
+    fps_limit: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -392,6 +414,85 @@ fn page_size_labels() -> Vec<String> {
         .chain(PAGE_SIZE_OPTIONS.iter().map(|size| size.to_string()))
         .chain(std::iter::once(PageSize::Infinite.label()))
         .collect()
+}
+
+/// Fixed frame-rate caps offered in Preferences, in frames per second.
+pub(crate) const FPS_LIMIT_OPTIONS: [u32; 5] = [30, 60, 120, 144, 240];
+
+/// Label of the "follow the monitor" fps choice, shown with the detected
+/// refresh rate so the default is self-explanatory on any display.
+pub(crate) fn fps_monitor_label(monitor_hz: u32) -> String {
+    format!("Monitor · {monitor_hz} Hz")
+}
+
+/// Labels for the fps-limit select: the monitor entry first, then the fixed
+/// caps. Rebuilt in the view like the other selects, so the monitor entry
+/// always shows the rate detected for the display in use.
+pub(crate) fn fps_limit_labels(monitor_hz: u32) -> Vec<String> {
+    std::iter::once(fps_monitor_label(monitor_hz))
+        .chain(FPS_LIMIT_OPTIONS.iter().map(|fps| fps.to_string()))
+        .collect()
+}
+
+/// Inverse of [`fps_limit_labels`]: the monitor entry maps back to `None`
+/// (follow the display) and a numeric entry to that cap. `None` overall
+/// means the label matched nothing offered.
+pub(crate) fn fps_from_label(label: &str, monitor_hz: u32) -> Option<Option<u32>> {
+    if label == fps_monitor_label(monitor_hz) {
+        return Some(None);
+    }
+    let fps: u32 = label.parse().ok()?;
+    FPS_LIMIT_OPTIONS
+        .contains(&fps)
+        .then_some(Some(fps))
+}
+
+/// Refresh rate of the primary display in hertz, detected once per process
+/// (the display a window lives on has no public Rune accessor, and the app
+/// is single-window). Falls back to 60 where detection is unavailable.
+pub(crate) fn monitor_refresh_hz() -> u32 {
+    static CACHE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(detect_monitor_refresh_hz)
+}
+
+#[cfg(windows)]
+fn detect_monitor_refresh_hz() -> u32 {
+    // `DEVMODEW` field offsets we touch: dmSize at 68 and dmDisplayFrequency
+    // at 184 (dmDisplayOrientation/dmDisplayFixedOutput are DWORDs).
+    // `EnumDisplaySettingsW` with ENUM_CURRENT_SETTINGS (-1) fills the
+    // *current* mode of the primary display; no new dependency needed.
+    unsafe extern "system" {
+        fn EnumDisplaySettingsW(
+            device_name: *const u16,
+            mode_num: u32,
+            dev_mode: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    // SAFETY: the buffer is zeroed, 8-byte aligned and larger than DEVMODEW;
+    // `dmSize` is set to the struct size the API expects before the call.
+    unsafe {
+        let mut buf = [0u64; 32];
+        let bytes =
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), size_of_val(&buf));
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        let ok = EnumDisplaySettingsW(
+            std::ptr::null(),
+            u32::MAX,
+            buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+        );
+        if ok != 0 {
+            let hz = u32::from_le_bytes(bytes[184..188].try_into().unwrap_or([0; 4]));
+            if hz > 0 {
+                return hz;
+            }
+        }
+        60
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_monitor_refresh_hz() -> u32 {
+    60
 }
 
 /// Pad geometry for the current window, shared by the page-size calculation
@@ -638,13 +739,16 @@ pub struct SoundboardApp {
     monitor_device: Option<String>,
     audio_error: Option<String>,
 
-    /// Open/closed state for the four kit selects (output, input, monitor,
-    /// page size); the option lists are rebuilt from the device lists in the
-    /// view, so they can never go stale.
+    /// Open/closed state for the five kit selects (output, input, monitor,
+    /// page size, fps limit); the option lists are rebuilt from the device
+    /// lists in the view, so they can never go stale.
     output_picker: SelectState,
     input_picker: SelectState,
     monitor_picker: SelectState,
     page_size_picker: SelectState,
+    fps_picker: SelectState,
+    /// Interface refresh-rate cap; `None` follows the monitor's refresh rate.
+    fps_limit: Option<u32>,
 
     /// Identical files decode once and share the result across pads.
     decode_inflight: HashMap<DecodeCacheKey, Vec<DecodeWaiter>>,
@@ -739,6 +843,10 @@ pub struct SoundboardApp {
     /// Raised once the update installer launched successfully; `poll` quits
     /// the app so the setup can replace the executable.
     quit_requested: bool,
+    /// Deadline until which live UI telemetry redraws pause after a window
+    /// move (`WindowEvent::Moved`), so Windows' modal move loop never fights
+    /// competing GPU presents.
+    window_moving_until: Option<Instant>,
     /// Last window size the view saw, for handlers that need the Auto page
     /// size outside a view build.
     viewport: Cell<(f32, f32)>,
@@ -959,6 +1067,8 @@ impl SoundboardApp {
             input_picker: SelectState::default(),
             monitor_picker: SelectState::default(),
             page_size_picker: SelectState::default(),
+            fps_picker: SelectState::default(),
+            fps_limit: persisted.fps_limit.filter(|fps| *fps > 0),
             decode_inflight: HashMap::new(),
             decode_cache: HashMap::new(),
             decode_running: HashSet::new(),
@@ -1011,6 +1121,7 @@ impl SoundboardApp {
             tile_drag: None,
             last_pointer_window: (0.0, 0.0),
             quit_requested: false,
+            window_moving_until: None,
             viewport: Cell::new((1280.0, 860.0)),
             trim_width: Rc::new(Cell::new(0.0)),
             eq_width: Rc::new(Cell::new(0.0)),
@@ -1377,36 +1488,93 @@ impl SoundboardApp {
     }
 }
 
-/// Startup hook: hand the app its waker, start the telemetry ticker (the old
-/// 33ms GPUI timer loop) and kick off the launch update check.
+/// Startup hook: hand the app its waker for worker-thread completions and
+/// kick off the launch update check. Telemetry pacing lives in `poll`
+/// (`Tx::wake_after`): an unconditional wake thread would keep the window
+/// non-idle forever, and during a Windows title-bar drag (the modal
+/// `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` loop) that turns into continuous
+/// frame presentation competing with `WM_MOVING` — the window stutters
+/// behind the pointer.
 pub(crate) fn setup(s: &mut SoundboardApp, waker: Waker) {
-    s.waker = Some(waker.clone());
-    let tick_waker = waker.clone();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_millis(33));
-            tick_waker();
-        }
-    });
+    s.waker = Some(waker);
     if std::env::var_os("SIMPLE_SOUNDBOARD_SKIP_UPDATE_CHECK").is_none() {
         s.spawn_update_check(false);
     }
 }
 
+pub(crate) fn on_window_event(s: &mut SoundboardApp, ev: &WindowEvent, tx: &mut Tx) -> bool {
+    match ev {
+        WindowEvent::Moved { .. } => {
+            s.window_moving_until = Some(Instant::now() + WINDOW_MOVE_QUIET);
+        }
+        WindowEvent::PointerMoved { .. }
+        | WindowEvent::PointerButton { .. }
+        | WindowEvent::Key(_)
+        | WindowEvent::Wheel { .. } => {
+            if s.window_moving_until.take().is_some() && s.has_live_telemetry() {
+                tx.wake_after_key(TELEMETRY_WAKE, Duration::ZERO);
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 pub(crate) fn poll(s: &mut SoundboardApp, _t: f64, tx: &mut Tx) -> bool {
+    if let Some(until) = s.window_moving_until {
+        let now = Instant::now();
+        if now < until {
+            // Defer telemetry, toast expiry, and background completions until
+            // the window stops moving so Windows' modal drag loop never
+            // competes with GPU frame presentation or occlusion walks.
+            tx.wake_after_key(
+                TELEMETRY_WAKE,
+                until
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(16)),
+            );
+            if s.quit_requested {
+                tx.quit();
+            }
+            return false;
+        }
+        s.window_moving_until = None;
+    }
+
     let mut changed = false;
     while let Ok(event) = s.events_rx.try_recv() {
         changed |= s.apply_event(event);
     }
-    if let Some((_, shown_at)) = &s.toast
-        && shown_at.elapsed() >= TOAST_DURATION
-    {
-        s.toast = None;
-        changed = true;
+    if let Some((_, shown_at)) = &s.toast {
+        if shown_at.elapsed() >= TOAST_DURATION {
+            s.toast = None;
+            changed = true;
+        } else {
+            let remaining = TOAST_DURATION
+                .saturating_sub(shown_at.elapsed())
+                .max(Duration::from_millis(1));
+            tx.wake_after_key(TOAST_WAKE, remaining);
+        }
     }
-    let due = s.last_telemetry.elapsed() >= Duration::from_millis(30);
+    // Telemetry cadence follows the fps limit (the monitor's refresh rate by
+    // default): one tick per frame interval, however the user capped it.
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(s.effective_fps()));
+    let due = s.last_telemetry.elapsed() >= frame_interval;
     if due {
         changed |= s.refresh_telemetry();
+    }
+    // Deadline-based telemetry pacing: arm the next tick only while something
+    // visible can actually change — a rolling transport or live meters
+    // (playing, mic-monitored, or decaying to silence). An idle window arms
+    // nothing and Rune tallies no timers or frames, so even a title-bar move
+    // drag stays the OS's quiet translate. The arming wait shrinks by the time
+    // already spent since the last tick, so extra poll rounds (events, spinner
+    // frames) cannot postpone telemetry.
+    if s.has_live_telemetry() {
+        let wait = frame_interval
+            .saturating_sub(s.last_telemetry.elapsed())
+            .max(Duration::from_millis(1));
+        tx.wake_after_key(TELEMETRY_WAKE, wait);
     }
     if s.quit_requested {
         tx.quit();
@@ -1498,6 +1666,25 @@ impl SoundboardApp {
         self.save_state();
     }
 
+    /// Frames per second the interface refreshes at: the saved cap, or the
+    /// monitor's own refresh rate when no cap was picked (the default).
+    /// Clamped so a stray persisted value can never stall or spin the loop.
+    pub(crate) fn effective_fps(&self) -> u32 {
+        self.fps_limit
+            .filter(|fps| *fps > 0)
+            .unwrap_or_else(monitor_refresh_hz)
+            .clamp(10, 1000)
+    }
+
+    pub(crate) fn set_fps_limit(&mut self, fps_limit: Option<u32>) {
+        let fps_limit = fps_limit.filter(|fps| *fps > 0);
+        if fps_limit == self.fps_limit {
+            return;
+        }
+        self.fps_limit = fps_limit;
+        self.save_state();
+    }
+
     pub(crate) fn filtered_sound_indices(&self) -> Vec<usize> {
         let query = self.search_query.trim().to_lowercase();
         if query.is_empty() {
@@ -1527,6 +1714,14 @@ impl SoundboardApp {
         self.sounds
             .iter()
             .position(|sound| Some(sound.id) == self.selected_id)
+    }
+
+    fn has_live_telemetry(&self) -> bool {
+        (self.transport.is_some() && !self.paused)
+            || self.mic_monitor
+            || self.output_level_l > OUTPUT_METER_FLOOR
+            || self.output_level_r > OUTPUT_METER_FLOOR
+            || self.mic_level > MIC_METER_FLOOR
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -1802,9 +1997,21 @@ impl SoundboardApp {
             .clamp(0.0, 0.5);
         self.last_telemetry = now;
 
-        self.output_level_l = snapshot.output_level_l;
-        self.output_level_r = snapshot.output_level_r;
-        self.mic_level = snapshot.mic_level;
+        self.output_level_l = if snapshot.output_level_l > OUTPUT_METER_FLOOR {
+            snapshot.output_level_l
+        } else {
+            0.0
+        };
+        self.output_level_r = if snapshot.output_level_r > OUTPUT_METER_FLOOR {
+            snapshot.output_level_r
+        } else {
+            0.0
+        };
+        self.mic_level = if snapshot.mic_level > MIC_METER_FLOOR {
+            snapshot.mic_level
+        } else {
+            0.0
+        };
         self.transport = snapshot.current.clone();
         self.paused = snapshot.paused;
         self.live_sounds = snapshot.playing;
@@ -1853,9 +2060,13 @@ impl SoundboardApp {
             changed = true;
         }
 
-        if (self.output_level_l - prev_level_l).abs() > 0.001
-            || (self.output_level_r - prev_level_r).abs() > 0.001
-            || (self.mic_level - prev_mic).abs() > 0.001
+        let prev_db = peak_to_db(prev_level_l.max(prev_level_r)).map(|db| (db * 10.0).round());
+        let next_db =
+            peak_to_db(self.output_level_l.max(self.output_level_r)).map(|db| (db * 10.0).round());
+        if (normalize_peak(self.output_level_l) - normalize_peak(prev_level_l)).abs() > 0.004
+            || (normalize_peak(self.output_level_r) - normalize_peak(prev_level_r)).abs() > 0.004
+            || (normalize_peak(self.mic_level) - normalize_peak(prev_mic)).abs() > 0.004
+            || prev_db != next_db
             || self.paused != prev_paused
         {
             changed = true;
@@ -2368,6 +2579,7 @@ impl SoundboardApp {
             per_page: self.page_size.saved(),
             headphones_only: Some(self.headphones_only),
             polyphonic: Some(self.polyphonic),
+            fps_limit: self.fps_limit,
         };
         let Ok(json) = serde_json::to_string_pretty(&persisted) else {
             return;
@@ -3457,12 +3669,13 @@ fn load_state() -> PersistedState {
 #[cfg(test)]
 mod tests {
     use super::{
-        LibraryMetrics, PageSize, PersistedSound, PersistedState, SoundboardApp,
-        build_monitor_devices, decode_cache_key, eviction_candidate, fresh_sound_id,
-        initial_trim_view, normalize_path, page_size_labels, playback_watchdog_expired,
-        retained_pcm_bytes, snapped_zoom_span, speed_from_position, speed_slider_position,
-        state_path, trim_fraction_to_pct, trim_pct_to_fraction, trim_view_start_after_pan,
-        waveform_bar_filled, waveform_ratio, waveform_seek_ratio,
+        FPS_LIMIT_OPTIONS, LibraryMetrics, PageSize, PersistedSound, PersistedState,
+        SoundboardApp, build_monitor_devices, decode_cache_key, eviction_candidate,
+        fps_from_label, fps_limit_labels, fps_monitor_label, fresh_sound_id, initial_trim_view,
+        normalize_path, page_size_labels, playback_watchdog_expired, retained_pcm_bytes,
+        snapped_zoom_span, speed_from_position, speed_slider_position, state_path,
+        trim_fraction_to_pct, trim_pct_to_fraction, trim_view_start_after_pan, waveform_bar_filled,
+        waveform_ratio, waveform_seek_ratio,
     };
 
     fn auto_page_size_for(width: f32, height: f32, rem: f32) -> usize {
@@ -3502,6 +3715,91 @@ mod tests {
         assert_eq!(waveform_ratio(150.0, 100.0), Some(1.0));
         assert_eq!(waveform_ratio(-10.0, 100.0), Some(0.0));
         assert_eq!(waveform_ratio(50.0, 0.0), None);
+    }
+
+    #[test]
+    fn fps_limit_labels_roundtrip_through_the_monitor_entry() {
+        let labels = fps_limit_labels(240);
+        assert_eq!(labels[0], fps_monitor_label(240));
+        assert_eq!(labels[0], "Monitor · 240 Hz");
+        assert_eq!(labels.len(), FPS_LIMIT_OPTIONS.len() + 1);
+        assert_eq!(fps_from_label(&labels[0], 240), Some(None));
+        for (label, fps) in labels[1..].iter().zip(FPS_LIMIT_OPTIONS) {
+            assert_eq!(fps_from_label(label, 240), Some(Some(fps)));
+        }
+        // Unknown labels and caps the select never offered match nothing.
+        assert_eq!(fps_from_label("Monitor · 60 Hz", 240), None);
+        assert_eq!(fps_from_label("45", 240), None);
+        assert_eq!(fps_from_label("auto", 240), None);
+    }
+
+    #[test]
+    fn effective_fps_defaults_to_the_monitor_and_clamps_stray_values() {
+        let mut app = SoundboardApp::for_test();
+        assert_eq!(app.fps_limit, None);
+        assert_eq!(app.effective_fps(), super::monitor_refresh_hz());
+        app.fps_limit = Some(60);
+        assert_eq!(app.effective_fps(), 60);
+        app.fps_limit = Some(0);
+        assert_eq!(app.effective_fps(), super::monitor_refresh_hz());
+        app.fps_limit = Some(5000);
+        assert_eq!(app.effective_fps(), 1000);
+        app.fps_limit = Some(5);
+        assert_eq!(app.effective_fps(), 10);
+    }
+
+    #[test]
+    fn window_move_pauses_telemetry_and_pointer_activity_resumes_it() {
+        let mut app = SoundboardApp::for_test();
+        app.mic_monitor = true;
+        app.last_telemetry = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        app.toast("hello");
+
+        let mut tx = rune::Tx::default();
+        assert!(!super::on_window_event(
+            &mut app,
+            &rune::WindowEvent::Moved { x: 100, y: 50 },
+            &mut tx,
+        ));
+        assert!(app.window_moving_until.is_some());
+
+        // While the window is moving, poll defers telemetry and toast expiry
+        // without reporting changes (so no GPU frame is presented mid-drag).
+        let mut poll_tx = rune::Tx::default();
+        assert!(!super::poll(&mut app, 0.0, &mut poll_tx));
+        assert!(app.window_moving_until.is_some());
+        assert!(app.toast.is_some());
+
+        // Returning pointer input clears the move quiet window immediately.
+        let mut resume_tx = rune::Tx::default();
+        assert!(!super::on_window_event(
+            &mut app,
+            &rune::WindowEvent::PointerMoved {
+                x: 10.0,
+                y: 10.0,
+                physical_x: 10.0,
+                physical_y: 10.0,
+                mods: rune::Mods::default(),
+            },
+            &mut resume_tx,
+        ));
+        assert!(app.window_moving_until.is_none());
+    }
+
+    #[test]
+    fn paused_idle_state_has_no_live_telemetry() {
+        let mut app = SoundboardApp::for_test();
+        assert!(!app.has_live_telemetry());
+
+        app.mic_level = 0.002; // below -48 dB meter floor
+        assert!(!app.has_live_telemetry());
+
+        app.output_level_l = 0.05;
+        assert!(app.has_live_telemetry());
+
+        app.output_level_l = 0.0;
+        app.mic_monitor = true;
+        assert!(app.has_live_telemetry());
     }
 
     #[test]

@@ -680,6 +680,9 @@ impl Mixer {
     }
 
     fn push_mic(&mut self, samples: &[f32], channels: usize) {
+        if !self.mic_monitor {
+            return;
+        }
         let mut peak = 0.0f32;
         let stride = channels.max(1);
         for frame in samples.chunks(stride) {
@@ -2073,5 +2076,17 @@ mod tests {
         let mut buffer = vec![0.0f32; 48_000 * 2 * 3];
         mixer.render(&mut buffer, 2, 48_000);
         assert!(mixer.snapshot().current.is_none());
+    }
+
+    #[test]
+    fn idle_mic_input_does_not_raise_mic_level_when_monitor_is_off() {
+        let mut mixer = Mixer::default();
+        assert!(!mixer.mic_monitor);
+        mixer.push_mic(&vec![0.15f32; 480], 1);
+        assert_eq!(mixer.snapshot().mic_level, 0.0);
+
+        mixer.mic_monitor = true;
+        mixer.push_mic(&vec![0.15f32; 480], 1);
+        assert!(mixer.snapshot().mic_level > 0.1);
     }
 }
